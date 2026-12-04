@@ -62,6 +62,25 @@ label.asb-switch + .asb-switch-label { margin-left: 8px; vertical-align: middle;
 .asb-bar.asb-indet > span { width: 30% !important; animation: asb-slide 1.4s ease-in-out infinite; }
 @keyframes asb-slide { 0% { margin-left: -30%; } 100% { margin-left: 100%; } }
 .asb-progress .asb-cur { font-family: monospace; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* container picker: searchable tiles with the container's own icon */
+.asb-find { display: flex; align-items: center; gap: 10px; margin: 0 0 10px; flex-wrap: wrap; }
+.asb-find input[type=search] { width: 260px; max-width: 100%; margin: 0; }
+.asb-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px; max-height: 330px; overflow-y: auto; padding: 2px; }
+.asb-tile { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid rgba(128,128,128,.28); border-radius: 6px;
+            cursor: pointer; min-width: 0; background: rgba(128,128,128,.04); transition: border-color .12s, background .12s; }
+.asb-tile:hover { border-color: rgba(230,138,0,.6); background: rgba(230,138,0,.06); }
+.asb-tile.sel { border-color: #e68a00; box-shadow: inset 0 0 0 1px #e68a00; background: rgba(230,138,0,.1); }
+.asb-tile img, .asb-tile .asb-ico { width: 30px; height: 30px; flex: 0 0 30px; border-radius: 5px; object-fit: contain; }
+.asb-tile .asb-ico { display: flex; align-items: center; justify-content: center; font-size: 17px; background: rgba(128,128,128,.18); }
+.asb-tile .asb-tname { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.asb-tile .asb-tsub { font-size: .85em; opacity: .6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.asb-tile > div { min-width: 0; }
+.asb-none { padding: 10px; opacity: .65; }
+.asb-go { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 12px; padding: 10px 14px; border-radius: 6px;
+          background: rgba(230,138,0,.08); border: 1px solid rgba(230,138,0,.35); }
+.asb-go button { margin: 0; }
+.asb-go .asb-go-text { flex: 1 1 300px; }
+button.asb-danger { background: #d9534f !important; border-color: #d9534f !important; color: #fff !important; }
 .asb-pub { font-family: monospace; font-size: 12px; word-break: break-all; padding: 8px; border: 1px dashed rgba(128,128,128,.5); }
 
 /* Line up with Unraid's form layout: labels sit in a right-aligned 35% column, values to the right of it.
@@ -116,6 +135,38 @@ function asbHelpIcons(scope) {
     });
   });
 }
+
+// Container picker. items: [{key, name, sub, icon (container name for its Docker icon) or fa (font-awesome icon)}]
+// Built from DOM nodes, never HTML strings, because folder names come from containers.
+function asbTiles(box, items, onPick) {
+  box = $(box).empty();
+  if (!items.length) { box.append($('<div class="asb-none">').text('Nothing matches.')); return; }
+  items.forEach(function (it) {
+    const t = $('<div class="asb-tile" tabindex="0">').attr('data-key', it.key).attr('title', it.sub ? it.name + ' (' + it.sub + ')' : it.name);
+    const ico = $('<span class="asb-ico">').append($('<i class="fa">').addClass('fa-' + (it.fa || 'cube')));
+    if (it.icon) {
+      const img = $('<img alt="">').attr('src', '/state/plugins/dynamix.docker.manager/images/' + encodeURIComponent(it.icon) + '-icon.png');
+      img.on('error', function () { img.replaceWith(ico); });
+      t.append(img);
+    } else t.append(ico);
+    t.append($('<div>').append($('<div class="asb-tname">').text(it.name)).append(it.sub ? $('<div class="asb-tsub">').text(it.sub) : null));
+    t.on('click keydown', function (e) {
+      if (e.type === 'keydown' && e.key !== 'Enter' && e.key !== ' ') return;
+      e.preventDefault(); box.find('.asb-tile').removeClass('sel'); t.addClass('sel'); onPick(it);
+    });
+    box.append(t);
+  });
+}
+// appdata folders as picker items: the folder, which containers use it, and the first container's icon
+function asbFolderItems(list) {
+  return list.filter(f => f.dir && f.name[0] !== '.').sort((a, b) => a.name.localeCompare(b.name, undefined, {sensitivity: 'base'}))
+    .map(function (f) {
+      const others = f.containers.filter(c => c !== f.name);
+      return {key: f.name, name: f.name, containers: f.containers, icon: f.containers.indexOf(f.name) >= 0 ? f.name : f.containers[0],
+              fa: 'folder', sub: !f.containers.length ? 'no container uses it' : (others.length ? 'used by ' + f.containers.join(', ') : '')};
+    });
+}
+function asbFilter(items, q) { q = (q || '').toLowerCase(); return q ? items.filter(i => (i.name + ' ' + (i.sub || '')).toLowerCase().indexOf(q) >= 0) : items; }
 
 // On/off switch bound to a yes/no setting
 $(function () { setTimeout(function () { asbHelpIcons(document); }, 0); });

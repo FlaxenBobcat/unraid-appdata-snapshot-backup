@@ -7,3 +7,34 @@ Markdown="false"
 include '/usr/local/emhttp/plugins/appdata.snapshot.backup/pages/common.php';
 include '/usr/local/emhttp/plugins/appdata.snapshot.backup/pages/restore.php';
 ?>
+<div class="asb-rs">
+  <div class="asb-step" id="asbS1">
+    <h3><span class="asb-num">1</span> What do you want back? <span class="asb-chosen"></span></h3>
+    <div class="asb-find"><input type="search" id="asbFind" placeholder="Find a container..." autocomplete="off"></div>
+    <div class="asb-tiles" id="asbItems"><div class="asb-none"><i class="fa fa-spinner fa-spin"></i> Loading...</div></div>
+  </div>
+
+  <div class="asb-step off" id="asbS2">
+    <h3><span class="asb-num">2</span> From when? <span class="asb-chosen"></span></h3>
+    <div class="asb-pts" id="asbPts"><div class="asb-none">Pick something above first.</div></div>
+    <div class="asb-what" id="asbWhat" style="display:none"></div>
+    <div id="asbBrowseBox" style="display:none">
+      <div class="asb-crumbs" id="asbCrumbs"></div>
+      <div class="asb-browser"><table class="asb-table" id="asbBrowse"><thead><tr><th>Name</th><th>Size</th><th>Modified</th></tr></thead><tbody></tbody></table></div>
+      <div class="asb-msg" id="asbSelNote" style="display:none"></div>
+    </div>
+  </div>
+
+  <div class="asb-step off" id="asbS3">
+    <h3><span class="asb-num">3</span> How?</h3>
+    <div class="asb-modes" id="asbModes"></div>
+    <div class="asb-target" id="asbTargetRow" style="display:none">
+      <span>Copy into</span><input type="text" id="asbTarget" value="/mnt/user/temp/asb-restore">
+    </div>
+    <div class="asb-go">
+      <div class="asb-go-text" id="asbSum">Pick what to restore and from when.</div>
+      <button type="button" id="asbGo" disabled>Restore</button>
+    </div>
+    <div class="asb-progress" id="asbRun" style="display:none"></div>
+  </div>
+</div>

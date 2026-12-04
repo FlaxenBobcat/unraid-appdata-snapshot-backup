@@ -5,10 +5,24 @@
 
 <p class="asb-actions">
   <button type="button" onclick="asbRun('backup','Start a backup now? Containers keep running.')">Back up now</button>
-  <select id="asbOne" title="Back up just one container's folder, e.g. before you change something in it"><option value="">Back up one container...</option></select>
+  <button type="button" id="asbOneBtn" onclick="asbOneToggle()"><i class="fa fa-cube"></i> Back up one container</button>
   <button type="button" onclick="asbRun('check','Run this week\'s integrity check now?')">Check now</button>
   <button type="button" onclick="asbRun('archive','Make (or remake) this month\'s full archive now?')">Make monthly archive now</button>
 </p>
+
+<div id="asbOne" class="asb-panel" style="display:none;max-width:none;margin:8px 0 16px">
+  <div class="asb-find">
+    <h3 style="margin:0;flex:1 1 auto">Back up one container</h3>
+    <input type="search" id="asbOneFind" placeholder="Find a container..." autocomplete="off">
+    <button type="button" onclick="asbOneToggle(false)" title="Close" style="margin:0"><i class="fa fa-times"></i></button>
+  </div>
+  <p class="asb-muted" style="margin:0 0 10px">Handy before you change something in a container. Pick its folder; the container keeps running.</p>
+  <div class="asb-tiles" id="asbOneTiles"><div class="asb-none"><i class="fa fa-spinner fa-spin"></i> Loading...</div></div>
+  <div class="asb-go" id="asbOneGo" style="display:none">
+    <div class="asb-go-text"></div>
+    <button type="button" id="asbOneStart"></button>
+  </div>
+</div>
 
 <div class="title"><span class="left"><i class="fa fa-file-text-o title"></i>Log</span>
   <span class="right"><select id="asbLogSel">
@@ -38,19 +52,43 @@ function asbStartJob(data, q) {
 }
 function asbRun(job, q) { asbStartJob({job: job}, q); }
 
-// one-container backup: lists appdata folders with the containers that use them
-function asbLoadFolders() {
-  asbGet('folders').done(function (list) {
-    const sel = $('#asbOne');
-    list.filter(f => f.dir && f.name[0] !== '.').sort((a, b) => a.name.localeCompare(b.name)).forEach(function (f) {
-      const used = f.containers.length && !(f.containers.length === 1 && f.containers[0] === f.name) ? ' (' + f.containers.join(', ') + ')' : '';
-      sel.append($('<option>').val(f.name).text(f.name + used));
-    });
-  });
+// one-container backup: a searchable set of tiles, opened in place by the button; no pop-ups
+let asbOneItems = null, asbOnePick = null;
+function asbOneToggle(show) {
+  const p = $('#asbOne');
+  show = show === undefined ? !p.is(':visible') : show;
+  p.toggle(show); $('#asbOneBtn').toggleClass('active', show);
+  if (show) {
+    if (asbOneItems === null) asbGet('folders').done(function (list) { asbOneItems = asbFolderItems(list); asbOneDraw(); });
+    setTimeout(() => $('#asbOneFind').trigger('focus'), 50);
+  }
 }
-$('#asbOne').on('change', function () {
-  const f = $(this).val(); $(this).val('');
-  if (f) asbStartJob({job: 'backup', only: f}, 'Back up only "' + f + '" now? Its container keeps running. It shows up on the Restore tab as its own restore point.');
+function asbOneDraw() {
+  if (asbOneItems === null) return;   // still loading: keep the spinner
+  asbTiles('#asbOneTiles', asbFilter(asbOneItems || [], $('#asbOneFind').val()), function (it) {
+    asbOnePick = it;
+    const who = !it.containers.length ? '' : (it.containers.length === 1 && it.containers[0] === it.name ? 'It keeps running.'
+      : it.containers.join(', ') + ' keep' + (it.containers.length === 1 ? 's' : '') + ' running.');
+    $('#asbOneGo').show().find('.asb-go-text').empty()
+      .append($('<b>').text(it.name)).append(document.createTextNode(' will be backed up now. ' + who +
+        ' The backup is kept for 30 days and shows up on the Restore tab.'));
+    $('#asbOneStart').prop('disabled', false).text('Back up ' + it.name);
+  });
+  if (asbOnePick) $('#asbOneTiles .asb-tile').filter((i, el) => $(el).attr('data-key') === asbOnePick.key).addClass('sel');
+}
+$('#asbOneFind').on('input', asbOneDraw).on('keydown', function (e) {   // Enter picks the only match
+  if (e.key === 'Enter') { const t = $('#asbOneTiles .asb-tile'); if (t.length === 1) t.trigger('click'); }
+});
+$('#asbOneStart').on('click', function () {
+  if (!asbOnePick) return;
+  const b = $(this).prop('disabled', true).html('<i class="fa fa-spinner fa-spin"></i> Starting...');
+  asbPost('run', {job: 'backup', only: asbOnePick.key}).done(function () {
+    $('#asbLogSel').val('current'); asbOneToggle(false); $('#asbOneGo').hide(); asbOnePick = null;
+    $('#asbOneTiles .asb-tile').removeClass('sel'); setTimeout(asbRefresh, 1000);
+  }).fail(function (x) {
+    b.prop('disabled', false).text('Back up ' + asbOnePick.name);
+    $('#asbOneGo .asb-go-text').html('<span class="asb-fail">' + asbEsc((x.responseJSON || {}).error || 'Could not start') + '</span>');
+  });
 });
 
 function asbShowProgress(s) {
@@ -111,5 +149,5 @@ function asbLoadLog() {
   });
 }
 $('#asbLogSel').on('change', asbLoadLog);
-$(function () { asbRefresh(); asbLoadFolders(); asbProblems('#asbStProblems', '#asbStProblems'); });
+$(function () { asbRefresh(); asbProblems('#asbStProblems', '#asbStProblems'); });
 </script>
