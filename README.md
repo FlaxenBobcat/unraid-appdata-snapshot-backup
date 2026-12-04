@@ -145,6 +145,8 @@ Logs are in `/var/log/appdata.snapshot.backup/`. Settings are in `/boot/config/p
   error, not a fresh empty history. `asb new-repo` (or choosing "Start fresh" when changing the folder) starts one on purpose.
 - It warns when some appdata files are not on the snapshotted pool (on array disks after the mover, or in a nested
   btrfs subvolume), because those would be missing from the backup.
+- It warns when a container keeps data in a Docker volume (inside `docker.img`) instead of appdata, for example
+  Nextcloud All-in-One, because that data is not in the backup either. Empty volumes and cache folders are ignored.
 
 ## Building
 

@@ -303,6 +303,29 @@ coverage_problems() {
   done < <(btrfs subvolume list -o "$POOL" 2>/dev/null | awk '{print $NF}' | grep -E "^$SRC/" )
 }
 
+
+# Containers that keep data in Docker volumes (inside docker.img), which the appdata snapshot can't see. One line per
+# container. Empty volumes and cache/temp folders are skipped, since there is nothing there worth keeping.
+outside_data() {
+  command -v docker >/dev/null && docker info >/dev/null 2>&1 || return 0
+  local c img vols name dest src
+  while IFS=$'\t' read -r c img; do
+    vols=""
+    while IFS=$'\t' read -r name dest src; do
+      [[ -n "$name" ]] || continue
+      case "${dest,,}" in /tmp|/tmp/*|*/cache|*/caches|*/transcode|*/transcodes) continue ;; esac
+      [[ -n "$(ls -A "$src" 2>/dev/null)" ]] || continue
+      [[ "$name" =~ ^[0-9a-f]{64}$ ]] && name="an unnamed volume"
+      vols+="${vols:+, }$dest ($name)"
+    done < <(docker inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{"\t"}}{{.Destination}}{{"\t"}}{{.Source}}{{"\n"}}{{end}}{{end}}' "$c" 2>/dev/null)
+    [[ -n "$vols" ]] || continue
+    if [[ "$img" == *nextcloud/all-in-one* ]]; then
+      echo "$c (Nextcloud All-in-One) keeps its data in Docker volumes, not in $SRC, so it is NOT in these backups. Turn on the backup built into the AIO interface and point it at an array disk."
+    else
+      echo "$c keeps data in a Docker volume, not in $SRC, so it is NOT in these backups: $vols. To back it up, map that path to a folder in $SRC in the container's settings."
+    fi
+  done < <(docker ps -a --format '{{.Names}}{{"\t"}}{{.Image}}')
+}
 release_snapshot() {
   [[ -n "$SRC" ]] && mountpoint -q "$MNT/$SRC" && { umount "$MNT/$SRC" || umount -l "$MNT/$SRC"; }
   [[ -n "$SNAP" ]] && delete_snapshot "$SNAP"
@@ -466,6 +489,7 @@ cmd_backup() {
   if [[ -n "$only" ]]; then info "=== Appdata Snapshot Backup: $only only ==="; else info "=== Appdata Snapshot Backup: daily backup ==="; fi
   need_restic || { finish_backup; return; }
   local p; while IFS= read -r p; do [[ -n "$p" ]] && warn "$p"; done < <(coverage_problems)
+  if [[ -z "$only" ]]; then while IFS= read -r p; do [[ -n "$p" ]] && info "Not covered: $p"; done < <(outside_data); fi
 
   next_step "Preparing (hooks and database dumps)"
   run_hook pre_run
@@ -1106,6 +1130,7 @@ cmd_validate() {   # problems the settings page should show, as [{field, msg}] (
     [[ -n "$(cat "$REPOID" 2>/dev/null)" && ! -f "$REPO/config" ]] && on_mounted_fs "$REPO" \
       && v repo_path "Your backups are not at this folder any more. If the disk was swapped or the folder moved, put it back. To deliberately start a new, empty backup history, run \"asb new-repo\" in the terminal."
     while IFS= read -r p; do [[ -n "$p" ]] && v "" "$p"; done < <(coverage_problems)
+    while IFS= read -r p; do [[ -n "$p" ]] && v "" "$p"; done < <(outside_data)
     for h in pre_run pre_snapshot post_snapshot post_backup post_run pre_archive post_archive; do
       p="$(cfg ".hooks.$h")"; [[ -n "$p" && ! -f "$p" ]] && v "hooks.$h" "The script $p no longer exists."
     done

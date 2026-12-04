@@ -2,8 +2,8 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "appdata.snapshot.backup">
 <!ENTITY author    "FlaxenBobcat">
-<!ENTITY version   "2026.12.04i">
-<!ENTITY sha256    "33ffa893cab38ec4e023e3aa3111907bbd1e7053b7119548b71bebb1ebbdde68">
+<!ENTITY version   "2026.12.04j">
+<!ENTITY sha256    "bcc31667d7b52f50d6799e6557a8788509b0c042d11c0b50348debb505bc94a7">
 <!ENTITY restic    "0.20.0">
 <!ENTITY resticSHA "0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7">
 <!ENTITY gitURL    "https://raw.githubusercontent.com/FlaxenBobcat/unraid-appdata-snapshot-backup/main">
@@ -14,6 +14,9 @@
 ]>
 <PLUGIN name="&name;" author="&author;" version="&version;" pluginURL="&pluginURL;" min="7.0.0"
         support="https://github.com/FlaxenBobcat/unraid-appdata-snapshot-backup/issues" icon="clone">
+
+###2026.12.04j
+- Warns about containers that keep data in Docker volumes instead of appdata (for example Nextcloud All-in-One), since those are not in the backups
 
 <CHANGES>
 ###2026.12.04i
