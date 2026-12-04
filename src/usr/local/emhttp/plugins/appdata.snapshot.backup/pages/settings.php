@@ -214,7 +214,7 @@ function asbLoadSettings() {
 function asbShowSetup() {
   $('#asbSetup').show();
   asbGet('disks').done(function (d) {
-    const opts = d.map(x => '<option value="' + x.path + '">' + x.path.replace('/mnt/', '') + ' (' + asbSize(x.free) + ' free of ' + asbSize(x.size) + ')</option>').join('');
+    const opts = d.map(x => '<option value="' + asbEsc(x.path) + '">' + asbEsc(x.path.replace('/mnt/', '')) + ' (' + asbSize(x.free) + ' free of ' + asbSize(x.size) + ')</option>').join('');
     $('#asbSetupRepo').html(opts).val(d[0] ? d[0].path : '');
     $('#asbSetupArch').html(opts).val(d[1] ? d[1].path : (d[0] ? d[0].path : ''));
     asbSetupPaths();
@@ -250,7 +250,7 @@ $('#asbSettings').on('change input', 'input, select, textarea', function (e) { i
 $('#asbAdvToggle').on('change', function () { asbSetView(this.checked); });
 $('#asbRuleAdd').on('change', function () {
   const n = $(this).val(); if (!n) return;
-  if (!$('#asbFolders tr[data-f="' + n + '"]').length) $('#asbFolders tbody').append(asbFolderRow(n, {}));
+  if (!$('#asbFolders tr').filter(function () { return $(this).attr('data-f') === n; }).length) $('#asbFolders tbody').append(asbFolderRow(n, {}));
   $(this).val(''); asbChanged();
 });
 window.addEventListener('beforeunload', function (e) { if (asbDirty) { e.preventDefault(); e.returnValue = ''; } });

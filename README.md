@@ -29,6 +29,8 @@ and a restore tab, but it doesn't have to stop and restart every container to ge
   tests the connection before anything is created.
 - **Move backups to another disk.** Change the backup or archive folder and the plugin offers to move what's there:
   it copies, verifies every file, updates the setting and only then removes the old copy.
+- **Live progress.** The Status tab shows the current step, a progress bar, files and data done, and time left.
+- **Back up one container.** Pick a folder and back up just that, for example before you change something.
 - **Unraid notifications** at the level you choose: errors only, errors and warnings, or everything.
 
 ## Requirements
@@ -72,8 +74,16 @@ PostgreSQL are designed to recover from that. For databases you care about most,
 
 ### Why there's no local password
 
-The local repository is created with restic's `--insecure-no-password`, so there's no password to lose. The files
-are no more exposed than the live appdata on the same server. The **off-site** repository always has a password.
+The local repository is created with restic's `--insecure-no-password`, so there's no password to lose. That also
+means anyone who can read the backup folder can read everything in it, including the flash drive backup: Unraid's
+user password hashes, WireGuard keys and any other secrets under `/boot/config`. So:
+
+- Keep the backups in a share that is **not exported** over SMB/NFS (Shares → the share → Export: No). The plugin
+  warns you if it is. The backup folders are created with owner-only permissions, but "New Permissions" or a share
+  setting can loosen that.
+- This plugin's own off-site passwords and SSH key (`secrets.json`, `ssh/`) are left out of every local backup, so the
+  local copy can't be used to open the off-site ones. Keep the off-site password somewhere safe yourself.
+- The **off-site** repository always has a password.
 
 ## Restoring
 
@@ -108,7 +118,8 @@ restic -r /mnt/disk6/backups/restic --insecure-no-password snapshots
 ## Command line
 
 ```
-asb backup | check | archive [--force] | restore … | points | ls <id> <path>
+asb backup [--only <folder>] | check | archive [--force] | restore … | points | ls <id> <path>
+asb new-repo   (deliberately start a new, empty backup history)
 asb external-test <id> | external-init <id> | external-sync [<id>]
 asb move repo|archive <new folder>
 asb status | validate | update-cron
@@ -122,7 +133,12 @@ Logs are in `/var/log/appdata.snapshot.backup/`. Settings are in `/boot/config/p
 - It only ever deletes snapshots named `<pool>/.snapshots/asb-<date>-<job>` that are btrfs subvolumes.
 - Before writing, it checks that the backup and archive paths are on a mounted disk or share, so nothing is written
   into RAM if the array is stopped.
-- A restore in *replace* mode always keeps the current data as `<folder>.before-restore-<date>`.
+- A restore in *replace* mode always keeps the current data as `<folder>.before-restore-<date>`. Every step is checked:
+  if anything fails, the original folder is put back and its containers are started again.
+- A missing backup repository is never silently recreated. Once backups exist, a wrong path or a swapped disk is an
+  error, not a fresh empty history. `asb new-repo` (or choosing "Start fresh" when changing the folder) starts one on purpose.
+- It warns when some appdata files are not on the snapshotted pool (on array disks after the mover, or in a nested
+  btrfs subvolume), because those would be missing from the backup.
 
 ## Building
 

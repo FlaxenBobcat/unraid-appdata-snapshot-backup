@@ -29,7 +29,9 @@ function merged_settings() {
   $u = is_file($settings) ? (json_decode(file_get_contents($settings), true) ?: []) : [];
   return array_replace_recursive($d, $u);
 }
-function valid_rel($p) { return $p !== '' && strpos($p, '..') === false && strpos($p, "\0") === false; }
+// a path with no ".." segment (names like "foo..bar" are fine) and no NUL byte
+function valid_rel($p) { return $p !== '' && strpos($p, "\0") === false && !in_array('..', explode('/', $p), true); }
+function job_running() { global $asb; $s = json_decode(asb(['status']) ?: '{}', true); return $s['running'] ?? ''; }
 
 $action = $_REQUEST['action'] ?? '';
 $isPost = $_SERVER['REQUEST_METHOD'] === 'POST';
@@ -90,6 +92,11 @@ switch ($action) {
   case 'log':
     $job = preg_replace('/[^a-z]/', '', $_GET['job'] ?? 'current');
     $f = "/var/log/$plugin/" . ($job === 'current' ? 'current.log' : "$job.latest");
+    if (!is_file($f)) {   // after a reboot /var/log is empty: fall back to the copies kept on the flash
+      $kept = glob("$cfgDir/logs/" . ($job === 'current' ? '' : "$job-") . '*.log') ?: [];
+      usort($kept, fn($a, $b) => filemtime($b) - filemtime($a));
+      if ($kept) $f = $kept[0];
+    }
     $txt = is_file($f) ? shell_exec('tail -n 400 ' . escapeshellarg($f)) : '';
     out(['file' => is_link($f) ? readlink($f) : $f, 'text' => $txt ?? '']);
 
@@ -117,6 +124,8 @@ switch ($action) {
     foreach (['repo_path', 'archive_path'] as $k) if (!empty($_POST["keep_$k"]) && isset($cur[$k])) $new[$k] = $cur[$k];
     @mkdir($cfgDir, 0700, true);
     file_put_contents($settings, json_encode($new, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+    // a new backup folder without "move" means start fresh there: the next backup may create a new repository
+    if (isset($cur['repo_path'], $new['repo_path']) && $cur['repo_path'] !== $new['repo_path']) asb(['new-repo']);
     asb(['update-cron']);
     out(['ok' => true, 'problems' => json_decode(asb(['validate']) ?: '[]')]);
 
@@ -166,6 +175,7 @@ switch ($action) {
     $cur = array_merge($cur, ['repo_path' => $repo, 'archive_path' => $arch, 'enabled' => 'yes', 'setup_done' => 'yes']);
     @mkdir($cfgDir, 0700, true);
     file_put_contents($settings, json_encode($cur, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+    asb(['new-repo']);
     asb(['update-cron']);
     out(['ok' => true]);
 
@@ -174,6 +184,13 @@ switch ($action) {
     $job = $_POST['job'] ?? '';
     $dest = preg_replace('/[^a-z0-9]/', '', $_POST['dest'] ?? '');
     $allowed = ['backup' => ['backup'], 'check' => ['check'], 'archive' => ['archive', '--force']];
+    $bgJobs = array_merge(array_keys($allowed), ['external-sync', 'move', 'external-init']);
+    if (in_array($job, $bgJobs, true) && ($r = job_running()))
+      out(['error' => 'Already running: ' . explode(' ', $r)[0] . '. Wait for it to finish.'], 409);
+    if ($job === 'backup' && ($one = $_POST['only'] ?? '') !== '') {
+      if (!preg_match('/^[^\/\0]+$/', $one) || $one[0] === '.') out(['error' => 'bad folder'], 400);
+      asb_bg(['backup', '--only', $one]); out(['ok' => true]);
+    }
     if (isset($allowed[$job])) { asb_bg($allowed[$job]); out(['ok' => true]); }
     if ($job === 'external-sync') { asb_bg($dest ? ['external-sync', $dest] : ['external-sync']); out(['ok' => true]); }
     if ($job === 'external-test' || $job === 'external-init') out(['ok' => true, 'result' => json_decode(trim(asb([$job, $dest]) ?? ''), true)]);
@@ -188,6 +205,7 @@ switch ($action) {
 
   case 'restore':
     if (!$isPost) out(['error' => 'POST required'], 405);
+    if ($r = job_running()) out(['error' => 'Already running: ' . explode(' ', $r)[0] . '. Wait for it to finish.'], 409);
     $from = $_POST['from'] ?? '';
     $p = $_POST['path'] ?? '';
     $mode = ($_POST['mode'] ?? 'folder') === 'replace' ? 'replace' : 'folder';

@@ -17,7 +17,7 @@ Monthly archives restore a whole container folder, or a path you type in.</p></b
 <p class="asb-muted asb-indent">Progress and results appear on the Status / Log tab.</p>
 
 <script>
-let asbPoints = {snapshots: [], archives: []}, asbCur = null, asbPath = '', asbSel = '';
+let asbPoints = {snapshots: [], archives: []}, asbCur = null, asbPath = '', asbSel = '', ASB_SRC = 'appdata';
 
 function asbLoadPoints() {
   asbGet('points').done(function (p) {
@@ -25,7 +25,8 @@ function asbLoadPoints() {
     const s = $('#asbPoint').empty();
     const snaps = (p.snapshots || []).slice().sort((a, b) => b.time.localeCompare(a.time));
     const add = (label, list) => { if (list.length) s.append($('<optgroup>').attr('label', label).append(list)); };
-    add('Appdata (restic)', snaps.filter(x => x.tags.indexOf('appdata') >= 0).map(x => $('<option>').val('r:' + x.id + ':appdata').text(asbTime(x.time) + '  (' + x.id + ')')));
+    add('Appdata (restic)', snaps.filter(x => x.tags.indexOf('appdata') >= 0).map(x => $('<option>').val('r:' + x.id + ':' + ASB_SRC).text(asbTime(x.time) + '  (' + x.id + ')')));
+    add('Single container backups', snaps.filter(x => x.tags.indexOf('single') >= 0).map(x => $('<option>').val('r:' + x.id + ':' + ASB_SRC).text(asbTime(x.time) + '  ' + (x.paths[0] || '').split('/').pop() + ' only  (' + x.id + ')')));
     add('Flash drive (restic)', snaps.filter(x => x.tags.indexOf('flash') >= 0).map(x => $('<option>').val('r:' + x.id + ':flash').text(asbTime(x.time) + '  (' + x.id + ')')));
     add('Monthly full archives', (p.archives || []).map(x => $('<option>').val('a:' + x.month).text(x.month + '  (' + asbSize(x.size) + ')')));
     asbOpenPoint();
@@ -41,8 +42,13 @@ function asbOpenPoint() {
 }
 
 function asbCrumbs(path) {
-  const parts = path.split('/');
-  $('#asbCrumbs').html(parts.map((p, i) => '<a onclick="asbBrowse(\'' + asbEsc(parts.slice(0, i + 1).join('/')).replace(/'/g, "\\'") + '\')">' + asbEsc(p) + '</a>').join(' / '));
+  // built from DOM nodes with handlers, never from HTML strings: folder names inside a backup can contain anything
+  const parts = path.split('/'), box = $('#asbCrumbs').empty();
+  parts.forEach(function (p, i) {
+    if (i) box.append(document.createTextNode(' / '));
+    const to = parts.slice(0, i + 1).join('/');
+    box.append($('<a>').text(p).on('click', function () { asbBrowse(to); }));
+  });
 }
 
 function asbBrowse(path) {
@@ -68,7 +74,7 @@ function asbBrowseArchive() {
   const a = (asbPoints.archives || []).find(x => x.month === asbCur.month) || {files: []};
   const tb = $('#asbBrowse tbody').empty();
   a.files.filter(f => f.endsWith('.tar.zst') && !f.startsWith('_')).forEach(function (f) {
-    const name = f.replace(/\.tar\.zst$/, ''), full = 'appdata/' + name;
+    const name = f.replace(/\.tar\.zst$/, ''), full = ASB_SRC + '/' + name;
     const row = $('<tr>').append($('<td>').html('<i class="fa fa-archive"></i> ' + asbEsc(name))).append('<td></td><td></td>');
     row.on('click', function () { $('#asbBrowse tr').removeClass('asb-sel'); row.addClass('asb-sel'); asbSel = full; $('#asbSelPath').text(full); });
     tb.append(row);
@@ -82,8 +88,8 @@ function asbBrowseArchive() {
 
 function asbRestore(mode) {
   if (!asbCur || !asbSel) { swal('Nothing selected', 'Click a folder or file first.', 'warning'); return; }
-  const isTop = /^appdata\/[^/]+$/.test(asbSel);
-  if (mode === 'replace' && !isTop) { swal('Whole folders only', 'Replace works on a whole container folder, e.g. appdata/binhex-sonarr.', 'warning'); return; }
+  const isTop = asbSel.indexOf(ASB_SRC + '/') === 0 && asbSel.slice(ASB_SRC.length + 1).indexOf('/') < 0;
+  if (mode === 'replace' && !isTop) { swal('Whole folders only', 'Replace works on a whole container folder, e.g. ' + ASB_SRC + '/binhex-sonarr.', 'warning'); return; }
   const data = {from: asbCur.type, path: asbSel, mode: mode};
   if (asbCur.type === 'restic') data.id = asbCur.id; else data.month = asbCur.month;
   if (mode === 'folder') data.target = $('#asbTarget').val();
@@ -102,5 +108,5 @@ function asbDownload() {
 }
 
 $('#asbPoint').on('change', asbOpenPoint);
-$(asbLoadPoints);
+$(function () { asbGet('settings').done(function (c) { ASB_SRC = c.source_dir || 'appdata'; asbLoadPoints(); }); });
 </script>

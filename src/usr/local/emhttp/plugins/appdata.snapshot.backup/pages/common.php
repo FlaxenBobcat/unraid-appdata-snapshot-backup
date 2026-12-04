@@ -54,6 +54,14 @@ label.asb-switch + .asb-switch-label { margin-left: 8px; vertical-align: middle;
 .asb-choice label small { display: block; opacity: .7; }
 .asb-choice input { display: none; }
 .asb-msg { margin: 8px 0; }
+/* live progress */
+.asb-progress { border: 1px solid rgba(128,128,128,.3); border-radius: 4px; padding: 10px 14px; margin: 8px 0 16px; }
+.asb-progress h4 { margin: 0 0 6px; font-size: 1.05em; }
+.asb-bar { height: 10px; border-radius: 5px; background: rgba(128,128,128,.25); overflow: hidden; margin: 6px 0; }
+.asb-bar > span { display: block; height: 100%; background: #e68a00; transition: width .5s; }
+.asb-bar.asb-indet > span { width: 30% !important; animation: asb-slide 1.4s ease-in-out infinite; }
+@keyframes asb-slide { 0% { margin-left: -30%; } 100% { margin-left: 100%; } }
+.asb-progress .asb-cur { font-family: monospace; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .asb-pub { font-family: monospace; font-size: 12px; word-break: break-all; padding: 8px; border: 1px dashed rgba(128,128,128,.5); }
 
 /* Line up with Unraid's form layout: labels sit in a right-aligned 35% column, values to the right of it.
@@ -72,7 +80,10 @@ const ASB_API = '/plugins/appdata.snapshot.backup/include/api.php';
 const ASB_CSRF = '<?= htmlspecialchars($var['csrf_token'] ?? '') ?>';
 function asbGet(action, params) { return $.getJSON(ASB_API, Object.assign({action: action}, params || {})); }
 function asbPost(action, data) { return $.post(ASB_API, Object.assign({action: action, csrf_token: ASB_CSRF}, data || {}), null, 'json'); }
-function asbEsc(s) { return $('<div>').text(s == null ? '' : String(s)).html(); }
+// Escapes for both text and quoted attribute values (file and folder names come from containers, so treat them as hostile)
+function asbEsc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"'`]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;', '`': '&#96;'})[c]);
+}
 function asbSize(b) { b = Number(b) || 0; const u = ['B','KB','MB','GB','TB']; let i = 0; while (b >= 1024 && i < 4) { b /= 1024; i++; } return b.toFixed(i ? 1 : 0) + ' ' + u[i]; }
 function asbTime(t) { if (!t) return '-'; const d = new Date(typeof t === 'number' ? t * 1000 : t); return d.toLocaleString(); }
 function asbResult(r) {

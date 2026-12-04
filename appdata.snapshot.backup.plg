@@ -2,8 +2,8 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "appdata.snapshot.backup">
 <!ENTITY author    "FlaxenBobcat">
-<!ENTITY version   "2026.12.04c">
-<!ENTITY md5       "d782cfbee0de130743d6f2a8fba13285">
+<!ENTITY version   "2026.12.04d">
+<!ENTITY sha256    "6227d43e5a081c73dc5d013067fd4ab865ee1c2a55c9c7e70f274ed65ef30cfc">
 <!ENTITY restic    "0.20.0">
 <!ENTITY resticSHA "0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7">
 <!ENTITY gitURL    "https://raw.githubusercontent.com/FlaxenBobcat/unraid-appdata-snapshot-backup/main">
@@ -16,6 +16,22 @@
         support="https://github.com/FlaxenBobcat/unraid-appdata-snapshot-backup/issues" icon="clone">
 
 <CHANGES>
+###2026.12.04d
+- Live progress on the Status tab: current step, progress bar, data and files done, time left
+- Back up a single container's folder from the Status tab
+- Clicking "Back up now" during a backup no longer blanks the log; it says a job is already running
+- A missing or different backup repository is an error, never silently recreated empty
+- Warns when appdata files sit outside the snapshotted pool (array disks, nested subvolumes)
+- Warns when backups are on the pool being backed up, or on a share exported to the network
+- Off-site passwords and SSH key are left out of the local flash backup
+- Fixed: folder names could inject script into the Restore tab
+- Replace-mode restores check every step and put the original back if anything fails
+- Database passwords no longer appear in the process list; a missing MariaDB password can't hang the dump
+- Recovers cleanly from a crashed run that left a snapshot mounted
+- Mount check now catches unmounted Unassigned Devices and remote shares
+- Prune runs weekly instead of nightly; integrity check rotates evenly across new year
+- Logs are kept on the flash so they survive a reboot; package checked with SHA256
+
 ###2026.12.04c
 - More than one off-site location, each with its own schedule and retention
 - S3 to a NAS at home: plain http or a self-signed certificate both work
@@ -42,7 +58,7 @@
 <!-- plugin package -->
 <FILE Name="&plgPATH;/&pkgNAME;.txz" Run="upgradepkg --install-new">
 <URL>&gitURL;/archive/&pkgNAME;.txz</URL>
-<MD5>&md5;</MD5>
+<SHA256>&sha256;</SHA256>
 </FILE>
 
 <!-- restic (official release, checksum verified) -->
