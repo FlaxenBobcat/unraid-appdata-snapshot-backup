@@ -587,10 +587,9 @@ cmd_update_cron() {
   local cron="$CFGDIR/$PLUGIN.cron" me="$PLUGDIR/scripts/asb" t h m
   {
     echo "# Appdata Snapshot Backup (generated, edit in Settings > Appdata Snapshot Backup)"
-    if [[ "$(cfg .enabled)" == "yes" ]]; then
+    if [[ "$(cfg .enabled)" != "yes" ]]; then echo "# scheduled backups are disabled"; else
       t="$(cfg .backup_time)"; h="${t%%:*}"; m="${t##*:}"
       echo "$((10#$m)) $((10#$h)) * * * $me backup --scheduled >/dev/null 2>&1"
-    fi
     if [[ "$(cfg .check_enabled)" == "yes" ]]; then
       t="$(cfg .check_time)"; h="${t%%:*}"; m="${t##*:}"
       echo "$((10#$m)) $((10#$h)) * * $(cfg .check_weekday) $me check --scheduled >/dev/null 2>&1"
@@ -602,6 +601,7 @@ cmd_update_cron() {
     if [[ "$(cfg .external.enabled)" == "yes" && "$(cfg .external.schedule)" == "weekly" ]]; then
       t="$(cfg .external.time)"; h="${t%%:*}"; m="${t##*:}"
       echo "$((10#$m)) $((10#$h)) * * $(cfg .external.weekday) $me external-sync --scheduled >/dev/null 2>&1"
+    fi
     fi
   } > "$cron"
   /usr/local/sbin/update_cron
