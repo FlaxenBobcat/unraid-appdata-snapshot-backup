@@ -15,12 +15,40 @@ function out($data, $code = 200) {
   echo is_string($data) ? $data : json_encode($data);
   exit;
 }
+// Settings and secrets are changed under the same lock the asb script uses, and replaced by rename with a
+// complete file, so a reader never sees a half-written or empty file. asb() lets go of the lock first,
+// because the script may need it.
+$jsonLock = null;
+function json_lock() {
+  global $jsonLock;
+  if ($jsonLock === null && ($jsonLock = fopen('/run/appdata.snapshot.backup.json.lock', 'c'))) flock($jsonLock, LOCK_EX);
+}
+function json_unlock() {
+  global $jsonLock;
+  if ($jsonLock) { flock($jsonLock, LOCK_UN); fclose($jsonLock); }
+  $jsonLock = null;
+}
+function read_json($p) {
+  if (!is_file($p)) return [];
+  $d = json_decode(file_get_contents($p), true);
+  if (!is_array($d)) out(['error' => basename($p) . ' could not be read; nothing was changed'], 500);
+  return $d;
+}
+function write_json($p, $data, $mode = null) {
+  $j = json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+  $tmp = dirname($p) . '/.' . basename($p) . '.' . getmypid();
+  if ($j === false || file_put_contents($tmp, $j) !== strlen($j)) { @unlink($tmp); out(['error' => 'Could not save ' . basename($p)], 500); }
+  if ($mode) @chmod($tmp, $mode);
+  if (!rename($tmp, $p)) { @unlink($tmp); out(['error' => 'Could not save ' . basename($p)], 500); }
+}
 function asb($args) {
   global $asb;
+  json_unlock();
   return shell_exec(escapeshellarg($asb) . ' ' . implode(' ', array_map('escapeshellarg', $args)) . ' 2>/dev/null');
 }
 function asb_bg($args) {
   global $asb;
+  json_unlock();
   exec('setsid nohup ' . escapeshellarg($asb) . ' ' . implode(' ', array_map('escapeshellarg', $args)) . ' >/dev/null 2>&1 &');
 }
 function merged_settings() {
@@ -41,7 +69,7 @@ switch ($action) {
   // ---------------------------------------------------------------- read-only
   case 'settings':
     $s = merged_settings();
-    $sec = is_file($secrets) ? (json_decode(file_get_contents($secrets), true) ?: []) : [];
+    $sec = read_json($secrets);
     foreach ($s['destinations'] ?? [] as $i => $d) {   // never send secrets to the browser, only whether they're set
       $ds = $sec['destinations'][$d['id']] ?? [];
       $s['destinations'][$i]['password_set'] = !empty($ds['password']);
@@ -117,13 +145,13 @@ switch ($action) {
     $new = json_decode($_POST['settings'] ?? '', true);
     if (!is_array($new)) out(['error' => 'invalid settings'], 400);
     // the Settings tab never edits off-site destinations, so keep them as they are
-    $cur = is_file($settings) ? (json_decode(file_get_contents($settings), true) ?: []) : [];
+    json_lock(); $cur = read_json($settings);
     unset($new['destinations'], $new['_defaults']);
     if (isset($cur['destinations'])) $new['destinations'] = $cur['destinations'];
     // a changed backup folder is only switched by the "move" job (or by "start fresh"), not silently here
     foreach (['repo_path', 'archive_path'] as $k) if (!empty($_POST["keep_$k"]) && isset($cur[$k])) $new[$k] = $cur[$k];
     @mkdir($cfgDir, 0700, true);
-    file_put_contents($settings, json_encode($new, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+    write_json($settings, $new);
     // a new backup folder without "move" means start fresh there: the next backup may create a new repository
     if (isset($cur['repo_path'], $new['repo_path']) && $cur['repo_path'] !== $new['repo_path']) asb(['new-repo']);
     asb(['update-cron']);
@@ -136,7 +164,7 @@ switch ($action) {
     $id = preg_replace('/[^a-z0-9]/', '', $d['id'] ?? '') ?: substr(bin2hex(random_bytes(4)), 0, 8);
     $d['id'] = $id;
     unset($d['password_set'], $d['env_keys'], $d['_post']);
-    $sec = is_file($secrets) ? (json_decode(file_get_contents($secrets), true) ?: []) : [];
+    json_lock(); $sec = read_json($secrets);
     if (!empty($_POST['password'])) $sec['destinations'][$id]['password'] = $_POST['password'];
     $env = json_decode($_POST['env'] ?? '{}', true) ?: [];
     foreach ($env as $k => $v) {
@@ -144,9 +172,9 @@ switch ($action) {
       if ($v === null) unset($sec['destinations'][$id]['env'][$k]); elseif ($v !== '') $sec['destinations'][$id]['env'][$k] = $v;
     }
     @mkdir($cfgDir, 0700, true);
-    file_put_contents($secrets, json_encode($sec, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+    write_json($secrets, $sec, 0600);
     @chmod($secrets, 0600);
-    $cur = is_file($settings) ? (json_decode(file_get_contents($settings), true) ?: []) : [];
+    json_lock(); $cur = read_json($settings);
     $list = $cur['destinations'] ?? []; $found = false;
     unset($d['cacert']);   // only the backend sets this, when it pins a certificate
     foreach ($list as $i => $x) if (($x['id'] ?? '') === $id) {
@@ -156,19 +184,19 @@ switch ($action) {
     }
     if (!$found) $list[] = $d;
     $cur['destinations'] = array_values($list);
-    file_put_contents($settings, json_encode($cur, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+    write_json($settings, $cur);
     asb(['update-cron']);
     out(['ok' => true, 'id' => $id]);
 
   case 'delete_destination':   // forgets the destination here; the copy stored there is left untouched
     if (!$isPost) out(['error' => 'POST required'], 405);
     $id = preg_replace('/[^a-z0-9]/', '', $_POST['id'] ?? '');
-    $cur = is_file($settings) ? (json_decode(file_get_contents($settings), true) ?: []) : [];
+    json_lock(); $cur = read_json($settings);
     $cur['destinations'] = array_values(array_filter($cur['destinations'] ?? [], fn($x) => ($x['id'] ?? '') !== $id));
-    file_put_contents($settings, json_encode($cur, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
-    $sec = is_file($secrets) ? (json_decode(file_get_contents($secrets), true) ?: []) : [];
+    write_json($settings, $cur);
+    json_lock(); $sec = read_json($secrets);
     unset($sec['destinations'][$id]);
-    file_put_contents($secrets, json_encode($sec, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+    write_json($secrets, $sec, 0600);
     asb(['update-cron']);
     out(['ok' => true]);
 
@@ -176,10 +204,10 @@ switch ($action) {
     if (!$isPost) out(['error' => 'POST required'], 405);
     $repo = rtrim($_POST['repo_path'] ?? '', '/'); $arch = rtrim($_POST['archive_path'] ?? '', '/');
     foreach ([$repo, $arch] as $p) if (!valid_rel($p) || strpos($p, '/mnt/') !== 0) out(['error' => 'Paths must be under /mnt'], 400);
-    $cur = is_file($settings) ? (json_decode(file_get_contents($settings), true) ?: []) : [];
+    json_lock(); $cur = read_json($settings);
     $cur = array_merge($cur, ['repo_path' => $repo, 'archive_path' => $arch, 'enabled' => 'yes', 'setup_done' => 'yes']);
     @mkdir($cfgDir, 0700, true);
-    file_put_contents($settings, json_encode($cur, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+    write_json($settings, $cur);
     asb(['new-repo']);
     asb(['update-cron']);
     out(['ok' => true]);

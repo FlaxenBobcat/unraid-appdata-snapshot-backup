@@ -2,8 +2,8 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "appdata.snapshot.backup">
 <!ENTITY author    "FlaxenBobcat">
-<!ENTITY version   "2026.12.04f">
-<!ENTITY sha256    "0042162572f94ca5f7c666e5eac91686919b232b81841e81fe88805c3297165d">
+<!ENTITY version   "2026.12.04g">
+<!ENTITY sha256    "e9822f4caccd31ab5abf46fd4df5ee36c29a184c0becc6ed63d5b5a6e5efe01e">
 <!ENTITY restic    "0.20.0">
 <!ENTITY resticSHA "0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7">
 <!ENTITY gitURL    "https://raw.githubusercontent.com/FlaxenBobcat/unraid-appdata-snapshot-backup/main">
@@ -16,6 +16,10 @@
         support="https://github.com/FlaxenBobcat/unraid-appdata-snapshot-backup/issues" icon="clone">
 
 <CHANGES>
+###2026.12.04g
+- Settings can no longer be wiped by two saves at once: every write is locked and only replaces the file when complete
+- Certificate pinning works with a login in the address (https://user:pass@nas:8000) and with IPv6 addresses
+
 ###2026.12.04f
 - Single-container backups are kept 30 days, stay local and no longer pile up forever
 - Database dumps: passwords containing a backslash work; a dump that runs too long is stopped inside the container too

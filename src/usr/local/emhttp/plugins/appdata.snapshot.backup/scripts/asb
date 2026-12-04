@@ -35,23 +35,38 @@ mkdir -p "$STATE" "$LOGDIR" "$CFGDIR"
 
 # ---------------------------------------------------------------- config
 
+# Rewrite a JSON file with jq: jset <file> <jq args...>. One writer at a time (the web UI takes the same lock),
+# and the file is only replaced, by rename, with a complete and valid result. A reader never sees it half
+# written, and a jq that fails or prints nothing leaves the old file as it was.
+JSON_LOCK=/run/appdata.snapshot.backup.json.lock
+jset() {
+  local f="$1" tmp rc=1; shift
+  exec 8>>"$JSON_LOCK"; flock -w 30 8 || { exec 8>&-; return 1; }
+  [[ -s "$f" ]] || echo '{}' > "$f"
+  tmp="$(mktemp -p "$(dirname "$f")" ".$(basename "$f").XXXXXX")"
+  if jq "$@" "$f" > "$tmp" 2>/dev/null && jq -e 'type == "object"' "$tmp" >/dev/null 2>&1; then
+    mv -f "$tmp" "$f" && rc=0
+  else rm -f "$tmp"; fi
+  exec 8>&-
+  return $rc
+}
+
 # Up to 2026.12.04b there was one off-site copy in settings.external, with its password and keys at the
 # top of secrets.json. Turn that into destinations[] entry "legacy" so an upgrade keeps copying off-site.
 migrate_settings() {
   [[ -s "$SETTINGS" ]] && grep -q '"external"' "$SETTINGS" || return 0
-  local tmp; tmp="$(mktemp)"
   if jq -e '(.external.repo // "") != ""' "$SETTINGS" >/dev/null 2>&1; then
-    jq '.destinations = ((.destinations // []) + [(.external + {id: "legacy", name: "Off-site copy"})] | unique_by(.id)) | del(.external)' \
-      "$SETTINGS" > "$tmp" && cat "$tmp" > "$SETTINGS"
+    # secrets first: if that fails, settings still have .external and the migration simply runs again next time
     if [[ -s "$SECRETS" ]] && jq -e 'has("password") or has("env")' "$SECRETS" >/dev/null 2>&1; then
-      jq '.destinations = ((.destinations // {}) + {legacy: {password: .password, env: (.env // {})}}) | del(.password, .env)' \
-        "$SECRETS" > "$tmp" && cat "$tmp" > "$SECRETS" && chmod 600 "$SECRETS"
+      jset "$SECRETS" '.destinations = ((.destinations // {}) + {legacy: {password: .password, env: (.env // {})}}) | del(.password, .env)' \
+        || return 0
+      chmod 600 "$SECRETS"
     fi
-    MIGRATED=1
+    jset "$SETTINGS" '.destinations = ((.destinations // []) + [(.external + {id: "legacy", name: "Off-site copy"})] | unique_by(.id)) | del(.external)' \
+      && MIGRATED=1
   else
-    jq 'del(.external)' "$SETTINGS" > "$tmp" && cat "$tmp" > "$SETTINGS"   # set up but never used: nothing to carry over
+    jset "$SETTINGS" 'del(.external)'   # set up but never used: nothing to carry over
   fi
-  rm -f "$tmp"
 }
 
 MIGRATED=0
@@ -120,14 +135,11 @@ restic_progress() {   # restic_progress <summary-file> <label>
 }
 
 set_status() {   # set_status <job> <result> <message> [extra-json]
-  local extra="$4" tmp
+  local extra="$4"
   [[ -n "$extra" ]] || extra="{}"
-  tmp="$(mktemp)"
-  [[ -s "$STATUS" ]] || echo '{}' > "$STATUS"
-  jq --arg j "$1" --arg r "$2" --arg m "$3" --argjson s "${JOB_START:-0}" --argjson e "$(date +%s)" \
+  jset "$STATUS" --arg j "$1" --arg r "$2" --arg m "$3" --argjson s "${JOB_START:-0}" --argjson e "$(date +%s)" \
      --arg log "$LOGFILE" --argjson x "$extra" \
-     '.[$j] = ((.[$j] // {} | {last_ok_duration} | with_entries(select(.value != null))) + {result:$r, message:$m, start:$s, end:$e, log:$log} + $x)' "$STATUS" > "$tmp" && cat "$tmp" > "$STATUS"
-  rm -f "$tmp"
+     '.[$j] = ((.[$j] // {} | {last_ok_duration} | with_entries(select(.value != null))) + {result:$r, message:$m, start:$s, end:$e, log:$log} + $x)'
 }
 
 notify() {   # notify <normal|warning|alert> <subject> <description>
@@ -683,8 +695,7 @@ set_dest_flag() {   # remember in settings.json that this destination's reposito
   set_dest_field initialized "$1"
 }
 set_dest_field() {   # set_dest_field <key> <value>  on the current destination in settings.json
-  local tmp; tmp="$(mktemp)"
-  jq --arg id "$DEST" --arg k "$1" --arg v "$2" '(.destinations[]? | select(.id==$id))[$k] = $v' "$SETTINGS" > "$tmp" && cat "$tmp" > "$SETTINGS"; rm -f "$tmp"
+  jset "$SETTINGS" --arg id "$DEST" --arg k "$1" --arg v "$2" '(.destinations[]? | select(.id==$id))[$k] = $v' || warn "Could not save $1 to settings"
   load_config
 }
 
@@ -697,12 +708,16 @@ tls_mode() {   # verify | pin | insecure  (older settings only had insecure_tls 
 # Fetch the server's certificate once and trust only that one from then on. Prints its SHA-256 fingerprint,
 # which the user compares with the one shown on the NAS.
 pin_cert() {
-  local repo host port f fp
+  local repo host port f fp sni=()
   repo="$(dcfg .repo)"
-  [[ "$repo" =~ https://\[?([^]/:]+)\]?(:([0-9]+))? ]] || { echo "pinning needs an https:// address"; return 1; }
-  host="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[3]:-443}"
+  # https://[user:pass@]host[:port]/...   host may be a name, an IPv4 address or a bracketed IPv6 address
+  local re='https://([^/@]*@)?(\[([0-9A-Fa-f:.]+)\]|([^]/:@[]+))(:([0-9]+))?'
+  [[ "$repo" =~ $re ]] || { echo "pinning needs an https:// address"; return 1; }
+  port="${BASH_REMATCH[6]:-443}"
+  if [[ -n "${BASH_REMATCH[3]}" ]]; then host="[${BASH_REMATCH[3]}]"; else host="${BASH_REMATCH[4]}"
+    [[ "$host" =~ ^[0-9.]+$ ]] || sni=(-servername "$host"); fi
   f="$CFGDIR/certs/$DEST.pem"; mkdir -p "$CFGDIR/certs"
-  timeout 15 openssl s_client -connect "$host:$port" -servername "$host" </dev/null 2>>"$LOGFILE" \
+  timeout 15 openssl s_client -connect "$host:$port" "${sni[@]}" </dev/null 2>>"$LOGFILE" \
     | openssl x509 -outform PEM > "$f.tmp" 2>>"$LOGFILE"
   [[ -s "$f.tmp" ]] || { rm -f "$f.tmp"; echo "could not fetch a certificate from $host:$port"; return 1; }
   mv -f "$f.tmp" "$f"; chmod 600 "$f"
@@ -879,8 +894,7 @@ move_one() {
       r check >>"$LOGFILE" 2>&1 || fail "restic check of the moved repository failed; the old copy was kept"
     fi
   fi
-  local tmp; tmp="$(mktemp)"
-  jq --arg k "$key" --arg v "$new" '.[$k] = $v' "$SETTINGS" > "$tmp" && cat "$tmp" > "$SETTINGS"; rm -f "$tmp"
+  jset "$SETTINGS" --arg k "$key" --arg v "$new" '.[$k] = $v' || fail "Could not save the new $key setting; the copy at $new is complete, set it in Settings by hand"
   info "Setting updated: $key = $new"
   next_step "Removing the old copy"
   if [[ -d "$old" && "$old" =~ ^/mnt/[^/]+/.+ ]]; then rm -rf -- "$old" && info "Removed the old copy at $old"; fi
