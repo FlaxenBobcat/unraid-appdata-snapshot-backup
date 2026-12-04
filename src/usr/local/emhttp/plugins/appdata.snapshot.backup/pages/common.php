@@ -20,9 +20,9 @@ function asb_switch($key) { return '<label class="asb-switch"><input type="check
 .asb-crumbs a { cursor: pointer; }
 textarea.asb-ex { width: 100%; min-height: 2.4em; font-family: monospace; font-size: 12px; }
 
-/* "?" help buttons next to every option */
-a.asb-help { margin-left: 6px; cursor: pointer; opacity: .55; text-decoration: none; }
-a.asb-help:hover, a.asb-help.open { opacity: 1; color: #e68a00; }
+/* hover a label: the mouse shows a "?"; click it for a plain-English explanation */
+dl.asb-has-help > dt { cursor: help; }
+dl.asb-has-help > dt:hover { text-decoration: underline dotted; text-underline-offset: 3px; }
 blockquote.asb-help-open { display: block !important; }
 
 /* small on/off switch that follows the theme */
@@ -55,6 +55,17 @@ label.asb-switch + .asb-switch-label { margin-left: 8px; vertical-align: middle;
 .asb-choice input { display: none; }
 .asb-msg { margin: 8px 0; }
 .asb-pub { font-family: monospace; font-size: 12px; word-break: break-all; padding: 8px; border: 1px dashed rgba(128,128,128,.5); }
+
+/* Line up with Unraid's form layout: labels sit in a right-aligned 35% column, values to the right of it.
+   Tables, button rows and notes start at the value column instead of the far left. */
+.asb-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.asb-panel, .asb-steps { margin-left: auto; margin-right: auto; max-width: 1000px; box-sizing: border-box; }
+@media (min-width: 769px) {
+  .asb-indent, #asbFolders, #asbDbs, #asbHooks, .asb-browser, .asb-crumbs, .asb-viewbar, .asb-problems, .asb-actions {
+    margin-left: calc(35% + 2rem); width: auto; max-width: 900px; }
+  .asb-viewbar { justify-content: flex-start; }
+  #asbFolders, #asbDbs, #asbHooks { width: calc(65% - 2rem); }
+}
 </style>
 <script>
 const ASB_API = '/plugins/appdata.snapshot.backup/include/api.php';
@@ -84,15 +95,13 @@ function asbProblems(sel, scope) {
   });
 }
 
-// Add a visible "?" to every option that has help text. Clicking it shows the plain-English explanation.
+// Options with help text: hovering the label shows the "?" cursor, clicking it shows the plain-English explanation.
 function asbHelpIcons(scope) {
   $(scope || document).find('dl').each(function () {
     const help = $(this).next('blockquote.inline_help');
-    const dt = $(this).children('dt').first();
-    if (!help.length || dt.find('.asb-help').length) return;
-    $('<a class="asb-help" title="What does this do?"><i class="fa fa-question-circle"></i></a>').appendTo(dt).on('click', function (e) {
-      e.preventDefault(); e.stopPropagation();
-      $(this).toggleClass('open'); help.toggleClass('asb-help-open');
+    if (!help.length || $(this).hasClass('asb-has-help')) return;
+    $(this).addClass('asb-has-help').children('dt').first().attr('title', 'Click for help').on('click', function (e) {
+      e.preventDefault(); help.toggleClass('asb-help-open');
     });
   });
 }

@@ -333,9 +333,9 @@ cmd_backup() {
   REPO_SIZE="$(dsize "$REPO")"
   finish_backup
 
-  if [[ "$(cfg .external.enabled)" == "yes" && "$(cfg .external.schedule)" == "after_backup" && $ERRORS -eq 0 ]]; then
+  if [[ $ERRORS -eq 0 ]] && jq -e '[.destinations[]? | select(.enabled=="yes" and .schedule=="after_backup")] | length > 0' <<<"$CONF" >/dev/null; then
     flock -u 9
-    "$0" external-sync --scheduled
+    "$0" external-sync --after-backup
   fi
 }
 
@@ -447,38 +447,48 @@ finish_archive() {
 
 # ---------------------------------------------------------------- external (off-site) copy
 
-xr() {   # restic against the external repo, with its password and credentials
+# Off-site copies go to one or more "destinations" (settings.destinations[]), each its own
+# password-protected restic repository. Passwords and cloud keys live in secrets.json, per destination id.
+
+DEST=""   # destination id currently being worked on
+dcfg()    { jq -r --arg id "$DEST" ".destinations[]? | select(.id==\$id) | $1 // empty" <<<"$CONF"; }
+dsecret() { [[ -s "$SECRETS" ]] && jq -r --arg id "$DEST" ".destinations[\$id]? | $1 // empty" "$SECRETS"; }
+dest_ids(){ jq -r '.destinations[]?.id' <<<"$CONF"; }
+
+xr() {   # restic against the current destination, with its password and credentials
   local pwf; pwf="$(mktemp -p "$STATE")"
-  secret .password > "$pwf"
+  dsecret .password > "$pwf"
   [[ -s "$pwf" ]] || echo "asb-probe-no-password-set" > "$pwf"   # lets the connection test run before a password is chosen
   local -a envs=() args=()
-  while IFS= read -r kv; do [[ -n "$kv" ]] && envs+=("$kv"); done < <(secret '.env // {} | to_entries[] | "\(.key)=\(.value)"')
-  local key; key="$(cfg .external.sftp_key)"
+  while IFS= read -r kv; do [[ -n "$kv" ]] && envs+=("$kv"); done < <(dsecret '.env // {} | to_entries[] | "\(.key)=\(.value)"')
+  local key; key="$(dcfg .sftp_key)"
   [[ -n "$key" ]] && args+=(-o "sftp.args=-i $key -o StrictHostKeyChecking=accept-new")
-  local lim; lim="$(cfg .external.limit_upload)"
+  [[ "$(dcfg .insecure_tls)" == "yes" ]] && args+=(--insecure-tls)
+  local lim; lim="$(dcfg .limit_upload)"
   [[ -n "$lim" && "$lim" != "0" ]] && args+=(--limit-upload "$lim")
-  env "${envs[@]}" RESTIC_PASSWORD_FILE="$pwf" "$RESTIC" -r "$(cfg .external.repo)" --cache-dir "$CACHE-external" "${args[@]}" "$@"
+  env "${envs[@]}" RESTIC_PASSWORD_FILE="$pwf" "$RESTIC" -r "$(dcfg .repo)" --cache-dir "$CACHE-external-$DEST" "${args[@]}" "$@"
   local rc=$?; rm -f "$pwf"; return $rc
 }
 
-set_external_flag() {   # remember in settings.json that the off-site repository is ready
+set_dest_flag() {   # remember in settings.json that this destination's repository is ready
   local tmp; tmp="$(mktemp)"
-  [[ -s "$SETTINGS" ]] || echo '{}' > "$SETTINGS"
-  jq --arg v "$1" '.external.initialized = $v' "$SETTINGS" > "$tmp" && cat "$tmp" > "$SETTINGS"; rm -f "$tmp"
+  jq --arg id "$DEST" --arg v "$1" '(.destinations[]? | select(.id==$id) | .initialized) = $v' "$SETTINGS" > "$tmp" && cat "$tmp" > "$SETTINGS"; rm -f "$tmp"
 }
 
-# Probe the external repository. Prints JSON {state, message}:
-#   ok        repository exists and the saved password opens it
-#   empty     destination reachable, no repository there yet (ready to create)
-#   locked    a repository exists but the password does not open it
-#   error     could not reach the destination (message says why)
+# Probe a destination. Prints JSON {state, message}:
+#   ok      repository exists and the saved password opens it
+#   empty   destination reachable, no repository there yet (ready to create)
+#   locked  a repository exists but the password does not open it
+#   error   could not reach the destination (message says why)
 external_probe() {
   local errf out; errf="$(mktemp -p "$STATE")"
   if xr cat config >/dev/null 2>"$errf"; then out='{"state":"ok","message":"Connected. The repository exists and the password works."}'
   elif grep -qiE 'repository does not exist|unable to open config file|Is there a repository at the following location' "$errf"; then
-    out='{"state":"empty","message":"Destination reachable. No repository there yet, so one will be created."}'
+    out='{"state":"empty","message":"Destination reachable. Nothing there yet, so a new repository will be created."}'
   elif grep -qiE 'wrong password|no key found' "$errf"; then
     out='{"state":"locked","message":"A repository already exists here, but this password does not open it."}'
+  elif grep -qiE 'x509|certificate' "$errf"; then
+    out='{"state":"error","message":"The server certificate is not trusted. If this is your own NAS with a self-signed certificate, tick \"Trust a self-signed certificate\"."}'
   else
     out="$(jq -n --arg m "$(grep -vE '^\s*$' "$errf" | tail -3 | paste -sd' ' -)" '{state:"error", message:("Could not connect: " + $m)}')"
   fi
@@ -494,44 +504,92 @@ cmd_keygen() {   # SSH key for SFTP destinations; prints the public key
   jq -n --arg k "$key" --arg p "$(cat "$key.pub")" '{key:$k, public:$p}'
 }
 
-cmd_external() {   # external-test | external-init | external-sync
-  local sub="$1" wait=0; [[ "$2" == "--scheduled" ]] && wait=21600
-  load_config; setup_repo_vars
-  if [[ -z "$(cfg .external.repo)" ]]; then
-    [[ "$sub" == "sync" ]] || { echo '{"state":"error","message":"No destination set."}'; return 1; }
+sync_one() {   # copy all backups to one destination, then apply its retention
+  local name; name="$(dcfg .name)"; name="${name:-$DEST}"
+  [[ -n "$(dsecret .password)" ]] || { error "$name: no password set"; set_status "external-$DEST" failed "No password set"; return 1; }
+  set_status "external-$DEST" running "Copying"
+  info "=== Off-site copy to $name ($(dcfg .repo)) ==="
+  if xr copy --from-repo "$REPO" --from-insecure-no-password --tag asb >>"$LOGFILE" 2>&1; then
+    xr forget --tag asb --group-by host,paths --keep-daily "$(dcfg .keep_daily)" --keep-weekly "$(dcfg .keep_weekly)" \
+      --keep-monthly "$(dcfg .keep_monthly)" --prune >>"$LOGFILE" 2>&1 || warn "$name: forget/prune reported a problem"
+    set_status "external-$DEST" success "Copy OK"; notify normal "Off-site copy OK" "Backups copied to $name"
+  else
+    error "$name: copy failed"; set_status "external-$DEST" failed "Copy failed"
+    notify alert "Off-site copy FAILED" "$name: check the log: $LOGFILE"
   fi
+}
+
+cmd_external() {   # external-test|external-init <id>   external-sync [<id>|--after-backup|--scheduled <id>]
+  local sub="$1"; shift
+  load_config; setup_repo_vars
   case "$sub" in
     test)   # no lock needed: read-only, and runs while you fill in the form
-      LOGFILE="$LOGDIR/external-test.log"; : > "$LOGFILE"
+      DEST="$1"; LOGFILE="$LOGDIR/external-test.log"; : > "$LOGFILE"
+      [[ -n "$(dcfg .repo)" ]] || { echo '{"state":"error","message":"No destination set."}'; return 1; }
       external_probe ;;
     init)
-      start_log external; take_lock 0
-      [[ -n "$(secret .password)" ]] || { echo '{"state":"error","message":"Set a password first."}'; return 1; }
+      DEST="$1"; start_log external; take_lock 0
+      [[ -n "$(dsecret .password)" ]] || { echo '{"state":"error","message":"Set a password first."}'; return 1; }
       ensure_repo || { echo '{"state":"error","message":"The local backup repository is not available yet."}'; return 1; }
       local p; p="$(external_probe)"
       case "$(jq -r .state <<<"$p")" in
-        ok)     set_external_flag yes; echo '{"state":"ok","message":"Connected to the existing repository."}' ;;
-        empty)  info "Creating external repository $(cfg .external.repo)"
+        ok)     set_dest_flag yes; echo '{"state":"ok","message":"Connected to the existing repository."}' ;;
+        empty)  info "Creating repository at $(dcfg .repo)"
                 if xr init --from-repo "$REPO" --from-insecure-no-password --copy-chunker-params >>"$LOGFILE" 2>&1; then
-                  set_external_flag yes; echo '{"state":"ok","message":"Repository created."}'
-                else error "External init failed"; echo '{"state":"error","message":"Creating the repository failed. See the log."}'; return 1; fi ;;
+                  set_dest_flag yes; echo '{"state":"ok","message":"Repository created."}'
+                else error "Creating the repository failed"; echo '{"state":"error","message":"Creating the repository failed. See the log."}'; return 1; fi ;;
         *)      echo "$p"; return 1 ;;
       esac ;;
     sync)
+      local wait=0 which="" id
+      case "$1" in --scheduled) wait=21600; which="$2" ;; --after-backup) wait=21600; which="after_backup" ;; *) which="$1" ;; esac
       start_log external; take_lock "$wait"
-      [[ -n "$(secret .password)" ]] || { error "Off-site copy has no password set"; set_status external failed "No password set"; return 1; }
-      set_status external running "Off-site copy running"
-      info "=== Copying backups to external repository ==="
-      if xr copy --from-repo "$REPO" --from-insecure-no-password --tag asb >>"$LOGFILE" 2>&1; then
-        xr forget --tag asb --group-by host,paths --keep-daily "$(cfg .external.keep_daily)" --keep-weekly "$(cfg .external.keep_weekly)" \
-          --keep-monthly "$(cfg .external.keep_monthly)" --prune >>"$LOGFILE" 2>&1 || warn "External forget/prune reported a problem"
-        set_status external success "Off-site copy OK"; notify normal "Off-site copy OK" "Backups copied to the external repository"
-      else
-        error "Off-site copy failed"; set_status external failed "Copy failed"
-        notify alert "Off-site copy FAILED" "Check the log: $LOGFILE"
-      fi ;;
+      ensure_repo || return 1
+      for id in $(dest_ids); do
+        DEST="$id"
+        [[ "$(dcfg .enabled)" == "yes" && "$(dcfg .initialized)" == "yes" ]] || continue
+        if [[ "$which" == "after_backup" ]]; then [[ "$(dcfg .schedule)" == "after_backup" ]] || continue
+        elif [[ -n "$which" ]]; then [[ "$id" == "$which" ]] || continue; fi
+        sync_one
+      done ;;
     *) echo "unknown external command" >&2; return 2 ;;
   esac
+}
+
+# ---------------------------------------------------------------- move backups to another disk/folder
+
+cmd_move() {   # move repo|archive <new path>: copy, verify, switch the setting, then remove the old copy
+  local what="$1" new="${2%/}" key old
+  case "$what" in repo) key=repo_path ;; archive) key=archive_path ;; *) echo "move repo|archive <path>" >&2; return 2 ;; esac
+  load_config; start_log move; take_lock 0
+  old="$(cfg ".$key")"; old="${old%/}"
+  set_status move running "Moving $what to $new"
+  info "=== Moving $what: $old -> $new ==="
+  fail() { error "$1"; set_status move failed "$1"; notify alert "Moving backups FAILED" "$1"; exit 1; }
+  [[ -n "$new" && "$new" != "$old" ]] || fail "The new folder is the same as the old one"
+  [[ "$new" == *..* ]] && fail "Invalid path"
+  on_mounted_fs "$new" || fail "$new is not on a mounted disk or share"
+  [[ "$new/" == "$old/"* || "$old/" == "$new/"* ]] && fail "The new folder can't be inside the old one (or the other way round)"
+  [[ -d "$new" && -n "$(ls -A "$new" 2>/dev/null)" ]] && fail "$new already has files in it. Pick an empty or new folder."
+  if [[ ! -d "$old" || -z "$(ls -A "$old" 2>/dev/null)" ]]; then
+    info "Nothing to move at $old; just switching the setting"
+  else
+    local need free; need="$(dsize "$old")"; mkdir -p "$new"; free="$(df -B1 --output=avail "$new" | tail -1 | tr -d ' ')"
+    [[ "$free" -gt "$need" ]] || fail "Not enough space at $new: needs $(human "$need"), has $(human "$free")"
+    info "Copying $(human "$need")..."
+    rsync -aH "$old/" "$new/" >>"$LOGFILE" 2>&1 || fail "Copy failed"
+    info "Verifying every file..."
+    [[ -z "$(rsync -aHn --checksum --itemize-changes "$old/" "$new/" 2>>"$LOGFILE" | head -1)" ]] || fail "Verification found differences; the old copy was kept"
+    if [[ "$what" == "repo" ]]; then
+      REPO="$new"; CACHE="$(cfg .cache_dir)"; setup_src_vars; [[ -n "$CACHE" ]] || CACHE="$POOL/.asb-cache"
+      r check >>"$LOGFILE" 2>&1 || fail "restic check of the moved repository failed; the old copy was kept"
+    fi
+  fi
+  local tmp; tmp="$(mktemp)"
+  jq --arg k "$key" --arg v "$new" '.[$k] = $v' "$SETTINGS" > "$tmp" && cat "$tmp" > "$SETTINGS"; rm -f "$tmp"
+  info "Setting updated: $key = $new"
+  if [[ -d "$old" && "$old" =~ ^/mnt/[^/]+/.+ ]]; then rm -rf -- "$old" && info "Removed the old copy at $old"; fi
+  set_status move success "Moved $what to $new"; notify normal "Backups moved" "$what now at $new"
 }
 
 # ---------------------------------------------------------------- browse (used by the web UI, JSON output)
@@ -694,7 +752,9 @@ cmd_validate() {   # problems the settings page should show, as [{field, msg}] (
     for h in pre_run pre_snapshot post_snapshot post_backup post_run pre_archive post_archive; do
       p="$(cfg ".hooks.$h")"; [[ -n "$p" && ! -f "$p" ]] && v "hooks.$h" "The script $p no longer exists."
     done
-    [[ "$(cfg .external.enabled)" == "yes" && -z "$(secret .password)" ]] && v "external" "The off-site copy is switched on but has no password."
+    for DEST in $(dest_ids); do
+      [[ "$(dcfg .enabled)" == "yes" && -z "$(dsecret .password)" ]] && v "dest.$DEST" "Off-site copy \"$(dcfg .name)\" is switched on but has no password."
+    done
   } | jq -s .
 }
 
@@ -714,10 +774,11 @@ cmd_update_cron() {
       t="$(cfg .archive_time)"; h="${t%%:*}"; m="${t##*:}"
       echo "$((10#$m)) $((10#$h)) $(cfg .archive_day) * * $me archive --scheduled >/dev/null 2>&1"
     fi
-    if [[ "$(cfg .external.enabled)" == "yes" && "$(cfg .external.schedule)" == "weekly" ]]; then
-      t="$(cfg .external.time)"; h="${t%%:*}"; m="${t##*:}"
-      echo "$((10#$m)) $((10#$h)) * * $(cfg .external.weekday) $me external-sync --scheduled >/dev/null 2>&1"
-    fi
+    for DEST in $(dest_ids); do
+      [[ "$(dcfg .enabled)" == "yes" && "$(dcfg .schedule)" == "weekly" ]] || continue
+      t="$(dcfg .time)"; h="${t%%:*}"; m="${t##*:}"
+      echo "$((10#$m)) $((10#$h)) * * $(dcfg .weekday) $me external-sync --scheduled $DEST >/dev/null 2>&1"
+    done
     fi
   } > "$cron"
   /usr/local/sbin/update_cron
@@ -734,7 +795,8 @@ Appdata Snapshot Backup
   asb restore ...            restore a folder or file (see the Restore tab, or the README)
   asb points                 list restore points (JSON)
   asb ls <id> <path>         list a folder inside a restic snapshot (JSON)
-  asb external-test|external-init|external-sync
+  asb external-test <id> | external-init <id> | external-sync [<id>]
+  asb move repo|archive <new folder>   move existing backups, verify, switch the setting
   asb external-keygen        SSH key for SFTP destinations
   asb detect-dbs             database containers that will be dumped (JSON)
   asb suggest-disks          array disks by free space (JSON)
@@ -750,11 +812,12 @@ case "$1" in
   download)      shift; cmd_download "$@" ;;
   points)        cmd_points ;;
   ls)            shift; cmd_ls "$@" ;;
-  external-test) cmd_external test ;;
+  external-test) cmd_external test "$2" ;;
   external-keygen) load_config; cmd_keygen ;;
+  move)          shift; cmd_move "$@" ;;
   detect-dbs)    cmd_detect_dbs ;;
   suggest-disks) cmd_suggest_disks ;;
-  external-init) cmd_external init ;;
+  external-init) cmd_external init "$2" ;;
   external-sync) shift; cmd_external sync "$@" ;;
   status)        cmd_status ;;
   validate)      cmd_validate ;;

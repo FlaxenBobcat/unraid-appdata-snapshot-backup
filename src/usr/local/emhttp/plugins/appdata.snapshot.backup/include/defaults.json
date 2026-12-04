@@ -30,22 +30,9 @@
     "pre_archive": "",
     "post_archive": ""
   },
-  "external": {
-    "enabled": "no",
-    "repo": "",
-    "sftp_key": "",
-    "schedule": "weekly",
-    "weekday": 0,
-    "time": "06:00",
-    "keep_daily": 7,
-    "keep_weekly": 4,
-    "keep_monthly": 6,
-    "limit_upload": 0,
-    "initialized": "no",
-    "type": "sftp"
-  },
   "setup_done": "no",
   "db_auto": "yes",
   "db_overrides": {},
-  "db_extra": []
+  "db_extra": [],
+  "destinations": []
 }

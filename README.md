@@ -23,8 +23,12 @@ and a restore tab, but it doesn't have to stop and restart every container to ge
   before or after the monthly archive. They work with the User Scripts plugin.
 - **Automatic database dumps.** Database containers (PostgreSQL, MariaDB/MySQL, MongoDB) are found automatically and
   exported just before the snapshot while they keep running. New ones are added automatically, with a notification.
-- **Off-site copy.** Optional copy to a second, password-protected repository over SFTP, S3, Backblaze B2, a restic REST
-  server, a USB disk or an rclone remote. A step-by-step setup tests the connection before anything is created.
+- **Off-site copies, as many as you like.** Each location is its own password-protected repository over SFTP, S3
+  (including MinIO or Garage on a NAS at home, with self-signed certificates), Backblaze B2, a restic REST server,
+  a USB disk or an rclone remote. Each has its own schedule, retention and upload limit. A step-by-step setup
+  tests the connection before anything is created.
+- **Move backups to another disk.** Change the backup or archive folder and the plugin offers to move what's there:
+  it copies, verifies every file, updates the setting and only then removes the old copy.
 - **Unraid notifications** at the level you choose: errors only, errors and warnings, or everything.
 
 ## Requirements
@@ -105,12 +109,13 @@ restic -r /mnt/disk6/backups/restic --insecure-no-password snapshots
 
 ```
 asb backup | check | archive [--force] | restore … | points | ls <id> <path>
-asb external-test | external-init | external-sync
+asb external-test <id> | external-init <id> | external-sync [<id>]
+asb move repo|archive <new folder>
 asb status | validate | update-cron
 ```
 
 Logs are in `/var/log/appdata.snapshot.backup/`. Settings are in `/boot/config/plugins/appdata.snapshot.backup/`:
-`settings.json`, plus `secrets.json` for the off-site password and keys.
+`settings.json`, plus `secrets.json` for off-site passwords and keys.
 
 ## Safety
 

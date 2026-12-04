@@ -34,7 +34,8 @@
   Usually only the first backup takes long; after that it only copies what changed.</p></blockquote>
 <dl><dt><b>Backups go to:</b></dt><dd><input type="text" data-k="repo_path" style="width:420px"></dd></dl>
 <blockquote class="inline_help"><p>The folder where the daily and weekly backups are kept. A path on one disk,
-  such as <code>/mnt/disk6/backups/...</code>, keeps them on that disk. The local backups have no password.</p></blockquote>
+  such as <code>/mnt/disk6/backups/...</code>, keeps them on that disk. The local backups have no password. To move them to another disk later,
+  just change this folder and click Apply: you'll be asked whether to move the existing backups across.</p></blockquote>
 <dl><dt><b>Keep daily backups:</b></dt><dd><input type="number" min="0" data-k="keep_daily" data-num style="width:80px"></dd></dl>
 <blockquote class="inline_help"><p>How many of the most recent days you can go back to. 7 means you can restore how things were on any of the last 7 days.</p></blockquote>
 <dl><dt><b>Keep weekly backups:</b></dt><dd><input type="number" min="0" data-k="keep_weekly" data-num style="width:80px"></dd></dl>
@@ -49,12 +50,13 @@
 <blockquote class="inline_help"><p>Once a month, also save a complete copy of each container's folder as a normal <code>.tar.zst</code> file.
   It doesn't depend on the backup tool, so if the main backups were ever damaged you could still extract these by hand.</p></blockquote>
 <dl><dt><b>Archives go to:</b></dt><dd><input type="text" data-k="archive_path" style="width:420px"></dd></dl>
-<blockquote class="inline_help"><p>Where the monthly archives are kept. Use a <b>different disk</b> from the daily backups.</p></blockquote>
+<blockquote class="inline_help"><p>Where the monthly archives are kept. Use a <b>different disk</b> from the daily backups. Change it any time;
+  you'll be offered to move the existing archives.</p></blockquote>
 <dl><dt><b>Keep monthly archives:</b></dt><dd><input type="number" min="1" data-k="keep_archives" data-num style="width:80px"></dd></dl>
 <blockquote class="inline_help"><p>How many months of full archives to keep. Each one is a complete copy, so each one uses the full size.</p></blockquote>
 <div class="asb-adv">
-<dl><dt><b>Day of month and time:</b></dt><dd><input type="number" min="1" max="28" data-k="archive_day" data-num style="width:70px">
-  <input type="time" data-k="archive_time"></dd></dl>
+<dl><dt><b>Day of month and time:</b></dt><dd><span class="asb-row"><input type="number" min="1" max="28" data-k="archive_day" data-num style="width:70px">
+  <input type="time" data-k="archive_time"></span></dd></dl>
 <blockquote class="inline_help"><p>When the monthly archive is made, for example the 1st of the month at 04:00. Days 29 to 31 are not offered because
   some months don't have them.</p></blockquote>
 </div>
@@ -72,9 +74,9 @@
 <blockquote class="inline_help"><p>Each week a <i>different</i> slice is read, so all of it gets checked over the cycle.
   A bigger slice finds problems sooner but keeps the disk busy for longer.</p></blockquote>
 <dl><dt><b>Day and time:</b></dt>
-  <dd><select data-k="check_weekday" data-num><option value="0">Sunday</option><option value="1">Monday</option><option value="2">Tuesday</option>
+  <dd><span class="asb-row"><select data-k="check_weekday" data-num><option value="0">Sunday</option><option value="1">Monday</option><option value="2">Tuesday</option>
     <option value="3">Wednesday</option><option value="4">Thursday</option><option value="5">Friday</option><option value="6">Saturday</option></select>
-    <input type="time" data-k="check_time"></dd></dl>
+    <input type="time" data-k="check_time"></span></dd></dl>
 <blockquote class="inline_help"><p>When the weekly check runs. It only reads, so it's safe at any time, but it does keep that disk busy.</p></blockquote>
 </div>
 
@@ -102,7 +104,7 @@
 <table class="asb-table" id="asbFolders"><thead><tr><th>Folder</th><th>Used by</th><th>Skip it all</th><th>Leave out inside it (one per line)</th><th></th></tr></thead><tbody></tbody></table>
 
 <div class="title"><span class="left"><i class="fa fa-code title"></i>User script hooks</span></div>
-<blockquote class="inline_help asb-help-open"><p>Run one of your User Scripts at a point in the backup, for example to pause something. Scripts get
+<blockquote class="inline_help asb-help-open asb-indent"><p>Run one of your User Scripts at a point in the backup, for example to pause something. Scripts get
   <code>ASB_JOB</code>, <code>ASB_HOOK</code>, <code>ASB_SNAPSHOT</code> and <code>ASB_RESULT</code>. A missing or failing script is
   logged as a warning and the backup carries on.</p></blockquote>
 <table class="asb-table" id="asbHooks"><tbody></tbody></table>
@@ -272,11 +274,38 @@ $('#asbSave').on('click', function () {
   $('#asbHooks select').each(function () { s.hooks[$(this).data('hook')] = $(this).val(); });
   ['hook_timeout', 'cache_dir'].forEach(k => { if (asbConf[k] !== undefined) s[k] = asbConf[k]; });
   s.setup_done = 'yes';
+
+  // A backup folder was changed: offer to move what's already there instead of silently starting over
+  asbGet('status').done(function (st) {
+    const moves = [];
+    if (asbConf.setup_done === 'yes' && s.repo_path !== asbConf.repo_path && st.repo.size > 0)
+      moves.push({what: 'repo', key: 'repo_path', label: 'daily and weekly backups', from: asbConf.repo_path, to: s.repo_path, size: st.repo.size});
+    if (asbConf.setup_done === 'yes' && s.archive_path !== asbConf.archive_path && st.archive.size > 0)
+      moves.push({what: 'archive', key: 'archive_path', label: 'monthly archives', from: asbConf.archive_path, to: s.archive_path, size: st.archive.size});
+    if (!moves.length) return asbDoSave(s, {});
+    const m = moves[0];
+    swal({title: 'Move your existing backups?', type: 'info', html: true, showCancelButton: true,
+      text: 'There are ' + asbSize(m.size) + ' of ' + m.label + ' in<br><code>' + asbEsc(m.from) + '</code><br><br>' +
+        '<b>Move them</b>: copy everything to the new folder, check every file, then remove the old copy. Backups are paused while it runs.<br><br>' +
+        '<b>Start fresh</b>: use the new folder from now on and leave the old backups where they are.',
+      confirmButtonText: 'Move them', cancelButtonText: 'Start fresh'
+    }, function (move) {
+      if (!move) return asbDoSave(s, {});
+      const keep = {}; moves.forEach(x => keep['keep_' + x.key] = 1);   // the move job switches the setting once the copy is verified
+      asbDoSave(s, keep).done(function () {
+        moves.forEach(x => asbPost('run', {job: 'move', what: x.what, path: x.to}));
+        swal('Moving', 'Follow it on the Status / Log tab. The setting switches over once every file has been checked.', 'success');
+      });
+    });
+  });
+});
+
+function asbDoSave(s, extra) {
   $('#asbSaveMsg').text('Saving...');
-  asbPost('save', {settings: JSON.stringify(s)}).done(function () {
+  return asbPost('save', Object.assign({settings: JSON.stringify(s)}, extra)).done(function () {
     asbDirty = false; asbLoadSettings(); $('#asbSaveMsg').text('Saved. Schedule updated.');
   }).fail(function () { $('#asbSaveMsg').text('Save failed'); });
-});
+}
 
 $(asbLoadSettings);
 </script>

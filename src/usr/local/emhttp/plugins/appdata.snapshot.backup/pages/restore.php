@@ -6,7 +6,7 @@ Monthly archives restore a whole container folder, or a path you type in.</p></b
 <div class="asb-crumbs" id="asbCrumbs"></div>
 <div class="asb-browser"><table class="asb-table" id="asbBrowse"><thead><tr><th>Name</th><th>Size</th><th>Modified</th></tr></thead><tbody></tbody></table></div>
 
-<p>Selected: <code id="asbSelPath">nothing</code></p>
+<p class="asb-indent">Selected: <code id="asbSelPath">nothing</code></p>
 <dl><dt><b>Restore to folder:</b></dt><dd><input type="text" id="asbTarget" value="/mnt/user/temp/asb-restore" style="width:420px">
   <button type="button" onclick="asbRestore('folder')">Restore here</button></dd></dl>
 <blockquote class="inline_help"><p>Safe: copies the selection into this folder and does not touch live appdata.</p></blockquote>
@@ -14,7 +14,7 @@ Monthly archives restore a whole container folder, or a path you type in.</p></b
 <blockquote class="inline_help"><p>Only for a whole container folder. Stops the containers that use it, keeps the current data as
 <code>&lt;folder&gt;.before-restore-&lt;date&gt;</code>, puts the backup in place and starts them again.</p></blockquote>
 <dl><dt><b>Download:</b></dt><dd><button type="button" onclick="asbDownload()">Download as .tar</button></dd></dl>
-<p class="asb-muted">Progress and results appear on the Status / Log tab.</p>
+<p class="asb-muted asb-indent">Progress and results appear on the Status / Log tab.</p>
 
 <script>
 let asbPoints = {snapshots: [], archives: []}, asbCur = null, asbPath = '', asbSel = '';

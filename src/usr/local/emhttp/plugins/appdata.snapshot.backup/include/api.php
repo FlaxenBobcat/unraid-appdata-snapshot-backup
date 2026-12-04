@@ -40,8 +40,11 @@ switch ($action) {
   case 'settings':
     $s = merged_settings();
     $sec = is_file($secrets) ? (json_decode(file_get_contents($secrets), true) ?: []) : [];
-    $s['external']['password_set'] = !empty($sec['password']);
-    $s['external']['env_keys'] = array_keys($sec['env'] ?? []);
+    foreach ($s['destinations'] ?? [] as $i => $d) {   // never send secrets to the browser, only whether they're set
+      $ds = $sec['destinations'][$d['id']] ?? [];
+      $s['destinations'][$i]['password_set'] = !empty($ds['password']);
+      $s['destinations'][$i]['env_keys'] = array_keys($ds['env'] ?? []);
+    }
     $s['_defaults'] = json_decode(file_get_contents($defaults), true);
     out($s);
 
@@ -106,32 +109,52 @@ switch ($action) {
     if (!$isPost) out(['error' => 'POST required'], 405);
     $new = json_decode($_POST['settings'] ?? '', true);
     if (!is_array($new)) out(['error' => 'invalid settings'], 400);
-    unset($new['external']['password_set'], $new['external']['env_keys']);
-    // keep the external section unless this save is from the External tab
+    // the Settings tab never edits off-site destinations, so keep them as they are
     $cur = is_file($settings) ? (json_decode(file_get_contents($settings), true) ?: []) : [];
-    if (!isset($new['external']) && isset($cur['external'])) $new['external'] = $cur['external'];
+    unset($new['destinations'], $new['_defaults']);
+    if (isset($cur['destinations'])) $new['destinations'] = $cur['destinations'];
+    // a changed backup folder is only switched by the "move" job (or by "start fresh"), not silently here
+    foreach (['repo_path', 'archive_path'] as $k) if (!empty($_POST["keep_$k"]) && isset($cur[$k])) $new[$k] = $cur[$k];
     @mkdir($cfgDir, 0700, true);
     file_put_contents($settings, json_encode($new, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
     asb(['update-cron']);
     out(['ok' => true, 'problems' => json_decode(asb(['validate']) ?: '[]')]);
 
-  case 'save_external':
+  case 'save_destination':   // add or update one off-site destination; secrets go to secrets.json only
     if (!$isPost) out(['error' => 'POST required'], 405);
-    $ext = json_decode($_POST['external'] ?? '', true);
-    if (!is_array($ext)) out(['error' => 'invalid'], 400);
+    $d = json_decode($_POST['destination'] ?? '', true);
+    if (!is_array($d)) out(['error' => 'invalid'], 400);
+    $id = preg_replace('/[^a-z0-9]/', '', $d['id'] ?? '') ?: substr(bin2hex(random_bytes(4)), 0, 8);
+    $d['id'] = $id;
+    unset($d['password_set'], $d['env_keys'], $d['_post']);
     $sec = is_file($secrets) ? (json_decode(file_get_contents($secrets), true) ?: []) : [];
-    if (!empty($_POST['password'])) $sec['password'] = $_POST['password'];
-    if (!empty($_POST['clear_password'])) unset($sec['password']);
+    if (!empty($_POST['password'])) $sec['destinations'][$id]['password'] = $_POST['password'];
     $env = json_decode($_POST['env'] ?? '{}', true) ?: [];
     foreach ($env as $k => $v) {
       if (!preg_match('/^[A-Z][A-Z0-9_]*$/', $k)) continue;
-      if ($v === null) unset($sec['env'][$k]); elseif ($v !== '') $sec['env'][$k] = $v;
+      if ($v === null) unset($sec['destinations'][$id]['env'][$k]); elseif ($v !== '') $sec['destinations'][$id]['env'][$k] = $v;
     }
+    @mkdir($cfgDir, 0700, true);
     file_put_contents($secrets, json_encode($sec, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
     @chmod($secrets, 0600);
     $cur = is_file($settings) ? (json_decode(file_get_contents($settings), true) ?: []) : [];
-    $cur['external'] = $ext;
+    $list = $cur['destinations'] ?? []; $found = false;
+    foreach ($list as $i => $x) if (($x['id'] ?? '') === $id) { $list[$i] = $d; $found = true; }
+    if (!$found) $list[] = $d;
+    $cur['destinations'] = array_values($list);
     file_put_contents($settings, json_encode($cur, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+    asb(['update-cron']);
+    out(['ok' => true, 'id' => $id]);
+
+  case 'delete_destination':   // forgets the destination here; the copy stored there is left untouched
+    if (!$isPost) out(['error' => 'POST required'], 405);
+    $id = preg_replace('/[^a-z0-9]/', '', $_POST['id'] ?? '');
+    $cur = is_file($settings) ? (json_decode(file_get_contents($settings), true) ?: []) : [];
+    $cur['destinations'] = array_values(array_filter($cur['destinations'] ?? [], fn($x) => ($x['id'] ?? '') !== $id));
+    file_put_contents($settings, json_encode($cur, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+    $sec = is_file($secrets) ? (json_decode(file_get_contents($secrets), true) ?: []) : [];
+    unset($sec['destinations'][$id]);
+    file_put_contents($secrets, json_encode($sec, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
     asb(['update-cron']);
     out(['ok' => true]);
 
@@ -149,10 +172,18 @@ switch ($action) {
   case 'run':
     if (!$isPost) out(['error' => 'POST required'], 405);
     $job = $_POST['job'] ?? '';
-    $allowed = ['backup' => ['backup'], 'check' => ['check'], 'archive' => ['archive', '--force'], 'external-sync' => ['external-sync']];
+    $dest = preg_replace('/[^a-z0-9]/', '', $_POST['dest'] ?? '');
+    $allowed = ['backup' => ['backup'], 'check' => ['check'], 'archive' => ['archive', '--force']];
     if (isset($allowed[$job])) { asb_bg($allowed[$job]); out(['ok' => true]); }
-    if ($job === 'external-test' || $job === 'external-init') out(['ok' => true, 'result' => json_decode(trim(asb([$job]) ?? ''), true)]);
+    if ($job === 'external-sync') { asb_bg($dest ? ['external-sync', $dest] : ['external-sync']); out(['ok' => true]); }
+    if ($job === 'external-test' || $job === 'external-init') out(['ok' => true, 'result' => json_decode(trim(asb([$job, $dest]) ?? ''), true)]);
     if ($job === 'external-keygen') out(json_decode(asb(['external-keygen']) ?: '{}', true));
+    if ($job === 'move') {
+      $what = ($_POST['what'] ?? '') === 'archive' ? 'archive' : 'repo';
+      $p = rtrim($_POST['path'] ?? '', '/');
+      if (!valid_rel($p) || strpos($p, '/mnt/') !== 0) out(['error' => 'The folder must be under /mnt'], 400);
+      asb_bg(['move', $what, $p]); out(['ok' => true]);
+    }
     out(['error' => 'unknown job'], 400);
 
   case 'restore':
