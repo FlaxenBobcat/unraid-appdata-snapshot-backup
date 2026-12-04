@@ -78,11 +78,17 @@ The local repository is created with restic's `--insecure-no-password`, so there
 means anyone who can read the backup folder can read everything in it, including the flash drive backup: Unraid's
 user password hashes, WireGuard keys and any other secrets under `/boot/config`. So:
 
-- Keep the backups in a share that is **not exported** over SMB/NFS (Shares → the share → Export: No). The plugin
-  warns you if it is. The backup folders are created with owner-only permissions, but "New Permissions" or a share
-  setting can loosen that.
+- Keep the backups in a share that is **not exported** over SMB/NFS (Shares → the share → Export: No), or set its
+  Security to Private with only trusted users. The plugin warns you if anyone on the network can read it. The backup
+  folders are created with owner-only permissions, but "New Permissions" or a share setting can loosen that.
 - This plugin's own off-site passwords and SSH key (`secrets.json`, `ssh/`) are left out of every local backup, so the
-  local copy can't be used to open the off-site ones. Keep the off-site password somewhere safe yourself.
+  local copy can't be used to open the off-site ones. That also means that if the flash drive is lost, you need to
+  have kept these yourself, somewhere other than this server:
+  - the off-site **repository password** (without it the off-site copy can't be opened by anyone, you included);
+  - the way in to the off-site storage: the **SFTP login or private key**, or the **S3/B2 access key and secret**
+    (these you can usually re-create from the provider's website or the other machine);
+  - for an HTTPS NAS with a pinned certificate, nothing: the plugin fetches and pins it again when you test the
+    connection.
 - The **off-site** repository always has a password.
 
 ## Restoring

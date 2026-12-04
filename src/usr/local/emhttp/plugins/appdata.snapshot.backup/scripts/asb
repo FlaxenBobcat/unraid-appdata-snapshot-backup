@@ -360,6 +360,11 @@ note_new_dbs() {   # tell the user once when a new database container starts bei
   fi
 }
 
+# value for a double-quoted option-file string (MariaDB, mongo YAML): backslash first, then quote
+optq() { local e="${1//\\/\\\\}"; printf '%s' "${e//\"/\\\"}"; }
+# docker exec with an outer time limit (limit seconds first); the hard kill follows 10 s later
+dx() { local t="$1"; shift; timeout -k 10 $((t + 30)) docker exec "$@"; }
+
 db_dumps() {
   local list n i c engine user out dir
   list="$(db_targets)"
@@ -385,20 +390,25 @@ db_dumps() {
     local envs pw mu
     envs="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c" 2>/dev/null)"
     envv() { sed -n "s/^$1=//p" <<<"$envs" | head -1; }
+    # The time limit also runs inside the container, so the dump itself stops (and lets go of its
+    # transaction) instead of only the docker client being killed. The outer limit is the backstop.
+    local T tq; T="$(cfg .hook_timeout)"
+    tq='command -v timeout >/dev/null 2>&1 && exec timeout "$0" "$@"; exec "$@"'
     case "$engine" in
-      postgres) timeout "$(cfg .hook_timeout)" docker exec "$c" pg_dumpall -U "${user:-postgres}" </dev/null ;;
+      postgres) dx "$T" "$c" sh -c "$tq" "$T" pg_dumpall -U "${user:-postgres}" </dev/null ;;
       mariadb|mysql)
         pw="$(envv MARIADB_ROOT_PASSWORD)"; [[ -n "$pw" ]] || pw="$(envv MYSQL_ROOT_PASSWORD)"
         [[ -n "$pw" ]] || info "Database dump: $c has no MARIADB_ROOT_PASSWORD/MYSQL_ROOT_PASSWORD set, trying root without a password"
-        { printf '[client]\nuser=root\n'; [[ -n "$pw" ]] && printf 'password="%s"\n' "${pw//\"/\\\"}"; } \
-          | timeout "$(cfg .hook_timeout)" docker exec -i "$c" sh -c 'if command -v mariadb-dump >/dev/null; then D=mariadb-dump; else D=mysqldump; fi
-              exec $D --defaults-extra-file=/dev/stdin --all-databases --single-transaction' ;;
+        { printf '[client]\nuser=root\n'; [[ -n "$pw" ]] && printf 'password="%s"\n' "$(optq "$pw")"; } \
+          | dx "$T" -i "$c" sh -c 'if command -v mariadb-dump >/dev/null; then D=mariadb-dump; else D=mysqldump; fi
+              command -v timeout >/dev/null 2>&1 && exec timeout "$0" $D --defaults-extra-file=/dev/stdin --all-databases --single-transaction
+              exec $D --defaults-extra-file=/dev/stdin --all-databases --single-transaction' "$T" ;;
       mongo)
         mu="$(envv MONGO_INITDB_ROOT_USERNAME)"; pw="$(envv MONGO_INITDB_ROOT_PASSWORD)"
         if [[ -n "$mu" ]]; then
-          printf 'password: "%s"\n' "${pw//\"/\\\"}" | timeout "$(cfg .hook_timeout)" docker exec -i "$c" \
+          printf 'password: "%s"\n' "$(optq "$pw")" | dx "$T" -i "$c" sh -c "$tq" "$T" \
             mongodump --archive --quiet --authenticationDatabase admin -u "$mu" --config=/dev/stdin
-        else timeout "$(cfg .hook_timeout)" docker exec "$c" mongodump --archive --quiet </dev/null; fi ;;
+        else dx "$T" "$c" sh -c "$tq" "$T" mongodump --archive --quiet </dev/null; fi ;;
       *) warn "Database dump: unknown engine '$engine' for $c"; continue ;;
     esac 2>>"$LOGFILE" | zstd -q -T0 -o "$out.tmp" -f
     if [[ $? -eq 0 && -s "$out.tmp" ]]; then mv -f "$out.tmp" "$out"; info "Database dump written: $out ($(human "$(stat -c %s "$out")"))"
@@ -460,7 +470,7 @@ cmd_backup() {
 
   local ex="$STATE/excludes.txt" summ="$STATE/backup-summary.json" rc target="$MNT/$SRC" tags=(--tag asb --tag appdata)
   exclude_list | sed "s#^#$MNT/$SRC/#" > "$ex"
-  if [[ -n "$only" ]]; then target="$MNT/$SRC/$only"; tags=(--tag asb --tag single); fi
+  if [[ -n "$only" ]]; then target="$MNT/$SRC/$only"; tags=(--tag single); fi   # kept 30 days, local only (see expire_singles)
   next_step "Backing up ${only:-$SRC}"
   info "Backing up $POOL/$SRC${only:+/$only} (from snapshot) to $REPO"
   RESTIC_PROGRESS_FPS=0.5 r backup "$target" --host "$(hostname)" "${tags[@]}" --exclude-file "$ex" --one-file-system --json \
@@ -501,6 +511,20 @@ retention() {
   if r forget --tag asb --group-by host,paths,tags --keep-daily "$(cfg .keep_daily)" --keep-weekly "$(cfg .keep_weekly)" "${prune[@]}" >>"$LOGFILE" 2>&1; then
     [[ ${#prune[@]} -gt 0 ]] && echo "$now" > "$CFGDIR/last_prune"
   else warn "restic forget/prune reported a problem"; fi
+  expire_singles
+}
+
+# One-off single-container backups are working copies, removed after 30 days. They're removed by ID because
+# restic's keep rules always keep the newest snapshot in each group, and each folder is its own group.
+expire_singles() {
+  local cut id t old=()
+  cut=$(( $(date +%s) - 30*86400 ))
+  while read -r id t; do
+    [[ -n "$id" ]] && (( $(date -d "$t" +%s 2>/dev/null || echo "$cut") < cut )) && old+=("$id")
+  done < <(r snapshots --tag single --json --no-lock 2>/dev/null | jq -r '.[] | "\(.id) \(.time)"')
+  [[ ${#old[@]} -gt 0 ]] || return 0
+  info "Removing ${#old[@]} single-container backup(s) older than 30 days"
+  r forget "${old[@]}" >>"$LOGFILE" 2>&1 || warn "Could not remove old single-container backups"
 }
 
 finish_backup() {
@@ -869,7 +893,7 @@ cmd_points() {   # all restore points: restic snapshots + monthly archives
   load_config; setup_repo_vars
   local snaps='[]' arch='[]' base d
   if [[ -f "$REPO/config" ]]; then
-    snaps="$(r snapshots --tag asb --json --no-lock 2>/dev/null | jq '[.[] | {id: .short_id, time, tags, paths}]' 2>/dev/null)" || snaps='[]'
+    snaps="$(r snapshots --tag asb --tag single --json --no-lock 2>/dev/null | jq '[.[] | {id: .short_id, time, tags, paths}]' 2>/dev/null)" || snaps='[]'
   fi
   base="$(cfg .archive_path)"
   if [[ -d "$base" ]]; then
@@ -1052,15 +1076,20 @@ cmd_validate() {   # problems the settings page should show, as [{field, msg}] (
         && grep -q '^shareUseCache="only"' "/boot/config/shares/$sh.cfg" && grep -q "^shareCachePool=\"$(basename "$POOL")\"" "/boot/config/shares/$sh.cfg" \
         && v "$( [[ "$p" == "$REPO" ]] && echo repo_path || echo archive_path)" "The $sh share lives only on $POOL, the pool being backed up. Use an array disk."
     done
-    # the local backups have no password, so they shouldn't be readable over the network
+    # The local backups have no password, so they shouldn't be readable over the network. A share set to
+    # Private (only users you pick) is fine; Public and Secure (anyone can read) are not.
+    local scfg secv
+    secv() { local s; s="$(sed -n "s/^$1=\"\(.*\)\"/\1/p" "$scfg" 2>/dev/null)"; echo "${s:-public}"; }
     for p in "$REPO" "$(cfg .archive_path)"; do
-      case "$p" in /mnt/user/*|/mnt/user0/*) sh="$(cut -d/ -f4 <<<"$p")" ;; /mnt/*/*) sh="$(cut -d/ -f4 <<<"$p")" ;; *) continue ;; esac
-      if grep -qx "\[$sh\]" /etc/samba/smb-shares.conf 2>/dev/null || grep -q "^\"\?/mnt/user/$sh\"\? " /etc/exports 2>/dev/null; then
-        v "" "The \"$sh\" share is shared on the network. Backups have no local password and include the flash drive (Unraid's user passwords, WireGuard keys). Set Export to \"No\" for \"$sh\" in Shares, or only allow trusted users."
+      case "$p" in /mnt/*/*) sh="$(cut -d/ -f4 <<<"$p")" ;; *) continue ;; esac
+      scfg="/boot/config/shares/$sh.cfg"
+      if { grep -qx "\[$sh\]" /etc/samba/smb-shares.conf 2>/dev/null && [[ "$(secv shareSecurity)" != private ]]; } \
+         || { grep -q "^\"\?/mnt/user/$sh\"\? " /etc/exports 2>/dev/null && [[ "$(secv shareSecurityNFS)" != private ]]; }; then
+        v "" "The \"$sh\" share can be read by anyone on your network. Backups have no local password and include the flash drive (Unraid's user passwords, WireGuard keys). In Shares > $sh, set Export to \"No\", or set Security to \"Private\" and give access only to users you trust."
         break
       fi
     done
-    [[ -n "$(cat "$REPOID" 2>/dev/null)" && -d "$REPO" && ! -f "$REPO/config" ]] && on_mounted_fs "$REPO" \
+    [[ -n "$(cat "$REPOID" 2>/dev/null)" && ! -f "$REPO/config" ]] && on_mounted_fs "$REPO" \
       && v repo_path "Your backups are not at this folder any more. If the disk was swapped or the folder moved, put it back. To deliberately start a new, empty backup history, run \"asb new-repo\" in the terminal."
     while IFS= read -r p; do [[ -n "$p" ]] && v "" "$p"; done < <(coverage_problems)
     for h in pre_run pre_snapshot post_snapshot post_backup post_run pre_archive post_archive; do
