@@ -35,10 +35,32 @@ mkdir -p "$STATE" "$LOGDIR" "$CFGDIR"
 
 # ---------------------------------------------------------------- config
 
+# Up to 2026.12.04b there was one off-site copy in settings.external, with its password and keys at the
+# top of secrets.json. Turn that into destinations[] entry "legacy" so an upgrade keeps copying off-site.
+migrate_settings() {
+  [[ -s "$SETTINGS" ]] && grep -q '"external"' "$SETTINGS" || return 0
+  local tmp; tmp="$(mktemp)"
+  if jq -e '(.external.repo // "") != ""' "$SETTINGS" >/dev/null 2>&1; then
+    jq '.destinations = ((.destinations // []) + [(.external + {id: "legacy", name: "Off-site copy"})] | unique_by(.id)) | del(.external)' \
+      "$SETTINGS" > "$tmp" && cat "$tmp" > "$SETTINGS"
+    if [[ -s "$SECRETS" ]] && jq -e 'has("password") or has("env")' "$SECRETS" >/dev/null 2>&1; then
+      jq '.destinations = ((.destinations // {}) + {legacy: {password: .password, env: (.env // {})}}) | del(.password, .env)' \
+        "$SECRETS" > "$tmp" && cat "$tmp" > "$SECRETS" && chmod 600 "$SECRETS"
+    fi
+    MIGRATED=1
+  else
+    jq 'del(.external)' "$SETTINGS" > "$tmp" && cat "$tmp" > "$SETTINGS"   # set up but never used: nothing to carry over
+  fi
+  rm -f "$tmp"
+}
+
+MIGRATED=0
 load_config() {
+  migrate_settings
   local user='{}'
   [[ -s "$SETTINGS" ]] && user="$(cat "$SETTINGS")"
   CONF="$(jq -s '.[0] * .[1]' "$DEFAULTS" <(echo "$user"))" || { echo "Invalid settings.json" >&2; exit 2; }
+  [[ "$MIGRATED" == 1 ]] && { MIGRATED=2; cmd_update_cron >/dev/null 2>&1; }   # schedule the migrated destination
 }
 cfg() { jq -r "$1 // empty" <<<"$CONF"; }
 secret() { [[ -s "$SECRETS" ]] && jq -r "$1 // empty" "$SECRETS"; }
@@ -622,16 +644,47 @@ xr() {   # restic against the current destination, with its password and credent
   local key; key="$(dcfg .sftp_key)"
   # known_hosts kept with the plugin settings on the flash, so the server key stays pinned across reboots
   [[ -n "$key" ]] && { mkdir -p "$CFGDIR/ssh"; args+=(-o "sftp.args=-i $key -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$CFGDIR/ssh/known_hosts"); }
-  [[ "$(dcfg .insecure_tls)" == "yes" ]] && args+=(--insecure-tls)
+  # TLS: normal checking, a pinned certificate (only that exact certificate is trusted), or no checking at all
+  case "$(tls_mode)" in
+    pin)      [[ -s "$(dcfg .cacert)" ]] && args+=(--cacert "$(dcfg .cacert)") ;;
+    insecure) args+=(--insecure-tls) ;;
+  esac
   local lim; lim="$(dcfg .limit_upload)"
   [[ -n "$lim" && "$lim" != "0" ]] && args+=(--limit-upload "$lim")
-  env "${envs[@]}" RESTIC_PASSWORD_FILE="$pwf" "$RESTIC" -r "$(dcfg .repo)" --cache-dir "$CACHE-external-$DEST" "${args[@]}" "$@"
+  ${XR_TIMEOUT:+timeout -k 5 "$XR_TIMEOUT"} env "${envs[@]}" RESTIC_PASSWORD_FILE="$pwf" "$RESTIC" -r "$(dcfg .repo)" --cache-dir "$CACHE-external-$DEST" "${args[@]}" "$@"
   local rc=$?; rm -f "$pwf"; return $rc
 }
 
 set_dest_flag() {   # remember in settings.json that this destination's repository is ready
+  set_dest_field initialized "$1"
+}
+set_dest_field() {   # set_dest_field <key> <value>  on the current destination in settings.json
   local tmp; tmp="$(mktemp)"
-  jq --arg id "$DEST" --arg v "$1" '(.destinations[]? | select(.id==$id) | .initialized) = $v' "$SETTINGS" > "$tmp" && cat "$tmp" > "$SETTINGS"; rm -f "$tmp"
+  jq --arg id "$DEST" --arg k "$1" --arg v "$2" '(.destinations[]? | select(.id==$id))[$k] = $v' "$SETTINGS" > "$tmp" && cat "$tmp" > "$SETTINGS"; rm -f "$tmp"
+  load_config
+}
+
+tls_mode() {   # verify | pin | insecure  (older settings only had insecure_tls yes/no)
+  local m; m="$(dcfg .tls_mode)"
+  [[ -n "$m" ]] || { [[ "$(dcfg .insecure_tls)" == "yes" ]] && m=insecure || m=verify; }
+  echo "$m"
+}
+
+# Fetch the server's certificate once and trust only that one from then on. Prints its SHA-256 fingerprint,
+# which the user compares with the one shown on the NAS.
+pin_cert() {
+  local repo host port f fp
+  repo="$(dcfg .repo)"
+  [[ "$repo" =~ https://\[?([^]/:]+)\]?(:([0-9]+))? ]] || { echo "pinning needs an https:// address"; return 1; }
+  host="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[3]:-443}"
+  f="$CFGDIR/certs/$DEST.pem"; mkdir -p "$CFGDIR/certs"
+  timeout 15 openssl s_client -connect "$host:$port" -servername "$host" </dev/null 2>>"$LOGFILE" \
+    | openssl x509 -outform PEM > "$f.tmp" 2>>"$LOGFILE"
+  [[ -s "$f.tmp" ]] || { rm -f "$f.tmp"; echo "could not fetch a certificate from $host:$port"; return 1; }
+  mv -f "$f.tmp" "$f"; chmod 600 "$f"
+  set_dest_field cacert "$f"
+  fp="$(openssl x509 -in "$f" -noout -fingerprint -sha256 | cut -d= -f2)"
+  echo "$fp"
 }
 
 # Probe a destination. Prints JSON {state, message}:
@@ -641,13 +694,22 @@ set_dest_flag() {   # remember in settings.json that this destination's reposito
 #   error   could not reach the destination (message says why)
 external_probe() {
   local errf out; errf="$(mktemp -p "$STATE")"
-  if xr cat config >/dev/null 2>"$errf"; then out='{"state":"ok","message":"Connected. The repository exists and the password works."}'
+  local rc; XR_TIMEOUT=45 xr cat config >/dev/null 2>"$errf"; rc=$?
+  # Order matters: a certificate failure is checked first, because restic's final message after TLS
+  # retries ("unable to open config file") would otherwise look like an empty, reachable destination.
+  if [[ $rc -eq 0 ]]; then out='{"state":"ok","message":"Connected. The repository exists and the password works."}'
+  elif grep -qiE 'x509|tls: failed to verify|certificate (signed by unknown|is not valid|has expired)' "$errf"; then
+    if [[ "$(tls_mode)" == "pin" ]]; then
+      out='{"state":"error","message":"The server presented a different certificate from the one pinned. If you replaced the NAS certificate, choose another mode and back to \"Pin this certificate\" to pin the new one, and compare its fingerprint with the NAS. Otherwise something else is answering at this address."}'
+    else
+      out='{"state":"error","message":"The server certificate is not trusted. For your own NAS with a self-signed certificate, choose \"Pin this certificate\". If it still fails (the certificate does not name this address), use \"Trust any certificate\"."}'
+    fi
+  elif [[ $rc -eq 124 ]]; then
+    out='{"state":"error","message":"No usable answer within 45 seconds. Check the address and port, and that it is really an S3 / restic server."}'
   elif grep -qiE 'repository does not exist|unable to open config file|Is there a repository at the following location' "$errf"; then
     out='{"state":"empty","message":"Destination reachable. Nothing there yet, so a new repository will be created."}'
   elif grep -qiE 'wrong password|no key found' "$errf"; then
     out='{"state":"locked","message":"A repository already exists here, but this password does not open it."}'
-  elif grep -qiE 'x509|certificate' "$errf"; then
-    out='{"state":"error","message":"The server certificate is not trusted. If this is your own NAS with a self-signed certificate, tick \"Trust a self-signed certificate\"."}'
   else
     out="$(jq -n --arg m "$(grep -vE '^\s*$' "$errf" | tail -3 | paste -sd' ' -)" '{state:"error", message:("Could not connect: " + $m)}')"
   fi
@@ -686,7 +748,15 @@ cmd_external() {   # external-test|external-init <id>   external-sync [<id>|--af
     test)   # no lock needed: read-only, and runs while you fill in the form
       DEST="$1"; LOGFILE="$LOGDIR/external-test.log"; : > "$LOGFILE"
       [[ -n "$(dcfg .repo)" ]] || { echo '{"state":"error","message":"No destination set."}'; return 1; }
-      external_probe ;;
+      local fp=""
+      if [[ "$(tls_mode)" == "pin" && ! -s "$(dcfg .cacert)" ]]; then   # first test after choosing "pin": fetch it now
+        fp="$(pin_cert)" || { jq -n --arg m "$fp" '{state:"error", message:("Could not pin the certificate: " + $m)}'; return 1; }
+      fi
+      local res; res="$(external_probe)"
+      [[ -z "$fp" && "$(tls_mode)" == "pin" ]] && fp="$(openssl x509 -in "$(dcfg .cacert)" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)"
+      if [[ -n "$fp" ]]; then
+        jq -c --arg fp "$fp" '.message += " Pinned certificate SHA-256: \($fp). Check it matches the one your NAS shows."' <<<"$res"
+      else echo "$res"; fi ;;
     init)
       DEST="$1"; take_lock external 0; start_log external
       [[ -n "$(dsecret .password)" ]] || { echo '{"state":"error","message":"Set a password first."}'; return 1; }
@@ -718,29 +788,69 @@ cmd_external() {   # external-test|external-init <id>   external-sync [<id>|--af
 
 # ---------------------------------------------------------------- move backups to another disk/folder
 
-cmd_move() {   # move repo|archive <new path>: copy, verify, switch the setting, then remove the old copy
-  local what="$1" new="${2%/}" key old
-  case "$what" in repo) key=repo_path ;; archive) key=archive_path ;; *) echo "move repo|archive <path>" >&2; return 2 ;; esac
-  load_config; take_lock move 0; start_log move
+# Where a path really lives. /mnt/user/<share>/x can be any of /mnt/<disk or pool>/<share>/x, so it expands to all of
+# them; a disk or pool path is itself. Used so /mnt/user/a and /mnt/disk6/a/sub are seen as overlapping.
+disk_paths() {
+  local p="${1%/}" m rest
+  case "$p" in
+    /mnt/user/*|/mnt/user0/*)
+      rest="${p#/mnt/user/}"; rest="${rest#/mnt/user0/}"
+      for m in /mnt/*; do
+        case "$m" in /mnt/user|/mnt/user0|/mnt/disks|/mnt/remotes|/mnt/addons|/mnt/rootshare) continue ;; esac
+        mountpoint -q "$m" && echo "$m/$rest"
+      done ;;
+    *) echo "$p" ;;
+  esac
+}
+paths_overlap() {   # true if one path is, or is inside, the other on any real disk
+  local a b
+  while read -r a; do while read -r b; do
+    [[ "$a/" == "$b/"* || "$b/" == "$a/"* ]] && return 0
+  done < <(disk_paths "$2"); done < <(disk_paths "$1")
+  return 1
+}
+
+# move repo <new> [archive <new>]: for each, copy, verify every file, switch the setting, then remove the old copy.
+# Several moves run one after the other in this one job, so a second can't be lost to the lock.
+cmd_move() {
+  local -a pairs=()
+  while [[ $# -ge 2 ]]; do
+    case "$1" in repo|archive) pairs+=("$1" "${2%/}") ;; *) echo "move repo|archive <path> [repo|archive <path>]" >&2; return 2 ;; esac
+    shift 2
+  done
+  [[ ${#pairs[@]} -gt 0 ]] || { echo "move repo|archive <path>" >&2; return 2; }
+  load_config; take_lock move 600; start_log move
+  local i
+  for ((i=0; i<${#pairs[@]}; i+=2)); do move_one "${pairs[i]}" "${pairs[i+1]}"; done
+}
+
+move_one() {
+  local what="$1" new="$2" key old
+  case "$what" in repo) key=repo_path ;; archive) key=archive_path ;; esac
+  load_config
   old="$(cfg ".$key")"; old="${old%/}"
+  PSTEPS=4; PSTEP=0
   set_status move running "Moving $what to $new"
   info "=== Moving $what: $old -> $new ==="
   fail() { error "$1"; set_status move failed "$1"; notify alert "Moving backups FAILED" "$1"; exit 1; }
   [[ -n "$new" && "$new" != "$old" ]] || fail "The new folder is the same as the old one"
-  [[ "$new" == *..* ]] && fail "Invalid path"
+  [[ "/$new/" == */../* ]] && fail "Invalid path"
   on_mounted_fs "$new" || fail "$new is not on a mounted disk or share"
-  [[ "$new/" == "$old/"* || "$old/" == "$new/"* ]] && fail "The new folder can't be inside the old one (or the other way round)"
+  paths_overlap "$old" "$new" && fail "The new folder is the same as, inside, or around the old one on the actual disk ($old vs $new). Pick a folder elsewhere."
   [[ -d "$new" && -n "$(ls -A "$new" 2>/dev/null)" ]] && fail "$new already has files in it. Pick an empty or new folder."
   if [[ ! -d "$old" || -z "$(ls -A "$old" 2>/dev/null)" ]]; then
     info "Nothing to move at $old; just switching the setting"
   else
-    local need free; need="$(dsize "$old")"; mkdir -p "$new"; free="$(df -B1 --output=avail "$new" | tail -1 | tr -d ' ')"
+    local need free; need="$(dsize "$old")"; mkdir -p "$new" && chmod 700 "$new"; free="$(df -B1 --output=avail "$new" | tail -1 | tr -d ' ')"
     [[ "$free" -gt "$need" ]] || fail "Not enough space at $new: needs $(human "$need"), has $(human "$free")"
+    next_step "Copying $(human "$need") of $what"
     info "Copying $(human "$need")..."
     rsync -aH "$old/" "$new/" >>"$LOGFILE" 2>&1 || fail "Copy failed"
+    next_step "Verifying every file"
     info "Verifying every file..."
     [[ -z "$(rsync -aHn --checksum --itemize-changes "$old/" "$new/" 2>>"$LOGFILE" | head -1)" ]] || fail "Verification found differences; the old copy was kept"
     if [[ "$what" == "repo" ]]; then
+      next_step "Checking the moved repository"
       REPO="$new"; CACHE="$(cfg .cache_dir)"; setup_src_vars; [[ -n "$CACHE" ]] || CACHE="$POOL/.asb-cache"
       r check >>"$LOGFILE" 2>&1 || fail "restic check of the moved repository failed; the old copy was kept"
     fi
@@ -748,6 +858,7 @@ cmd_move() {   # move repo|archive <new path>: copy, verify, switch the setting,
   local tmp; tmp="$(mktemp)"
   jq --arg k "$key" --arg v "$new" '.[$k] = $v' "$SETTINGS" > "$tmp" && cat "$tmp" > "$SETTINGS"; rm -f "$tmp"
   info "Setting updated: $key = $new"
+  next_step "Removing the old copy"
   if [[ -d "$old" && "$old" =~ ^/mnt/[^/]+/.+ ]]; then rm -rf -- "$old" && info "Removed the old copy at $old"; fi
   set_status move success "Moved $what to $new"; notify normal "Backups moved" "$what now at $new"
 }
@@ -999,7 +1110,7 @@ Appdata Snapshot Backup
   asb points                 list restore points (JSON)
   asb ls <id> <path>         list a folder inside a restic snapshot (JSON)
   asb external-test <id> | external-init <id> | external-sync [<id>]
-  asb move repo|archive <new folder>   move existing backups, verify, switch the setting
+  asb move repo|archive <new folder> [...]   move existing backups, verify, switch the setting
   asb external-keygen        SSH key for SFTP destinations
   asb detect-dbs             database containers that will be dumped (JSON)
   asb suggest-disks          array disks by free space (JSON)

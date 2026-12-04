@@ -87,7 +87,7 @@ function asbRefresh() {
       let extra = '';
       if (j[0] === 'backup' && x.added != null && x.result !== 'running') extra = '<div class="asb-muted">New data: ' + asbSize(x.added) + '</div>';
       if (x.result && x.result !== 'running' && x.end > x.start) extra += '<div class="asb-muted">Took ' + asbDur(x.end - x.start) + '</div>';
-      return '<div class="asb-card"><h4>' + j[1] + '</h4><div>' + asbResult(x.result) + '</div>' +
+      return '<div class="asb-card"><h4>' + asbEsc(j[1]) + '</h4><div>' + asbResult(x.result) + '</div>' +
         '<div class="asb-muted">' + asbEsc(x.message || '') + '</div><div class="asb-muted">' + (x.end ? asbTime(x.end) : '') + '</div>' + extra + '</div>';
     }).join(''));
     $('#asbStorage').html(

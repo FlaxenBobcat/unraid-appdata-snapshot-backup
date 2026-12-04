@@ -293,8 +293,14 @@ $('#asbSave').on('click', function () {
       if (!move) return asbDoSave(s, {});
       const keep = {}; moves.forEach(x => keep['keep_' + x.key] = 1);   // the move job switches the setting once the copy is verified
       asbDoSave(s, keep).done(function () {
-        moves.forEach(x => asbPost('run', {job: 'move', what: x.what, path: x.to}));
-        swal('Moving', 'Follow it on the Status / Log tab. The setting switches over once every file has been checked.', 'success');
+        // one job moves everything, one after the other
+        asbPost('run', {job: 'move', moves: JSON.stringify(moves.map(x => ({what: x.what, path: x.to})))}).done(function () {
+          setTimeout(function () { swal('Moving', 'Follow it on the Status / Log tab. The setting switches over once every file has been checked.', 'success'); }, 200);
+        }).fail(function (x) {
+          setTimeout(function () { swal('Not moved', ((x.responseJSON || {}).error || 'Could not start the move.') +
+            ' Your other settings were saved; the backup folders were left as they were. Try Apply again later.', 'warning'); }, 200);
+          asbLoadSettings();
+        });
       });
     });
   });

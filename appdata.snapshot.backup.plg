@@ -2,8 +2,8 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "appdata.snapshot.backup">
 <!ENTITY author    "FlaxenBobcat">
-<!ENTITY version   "2026.12.04d">
-<!ENTITY sha256    "6227d43e5a081c73dc5d013067fd4ab865ee1c2a55c9c7e70f274ed65ef30cfc">
+<!ENTITY version   "2026.12.04e">
+<!ENTITY sha256    "ab432b960816356123a28cccb5c0eeab08433d9f95ea4885890d45d2f6ee733e">
 <!ENTITY restic    "0.20.0">
 <!ENTITY resticSHA "0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7">
 <!ENTITY gitURL    "https://raw.githubusercontent.com/FlaxenBobcat/unraid-appdata-snapshot-backup/main">
@@ -16,6 +16,14 @@
         support="https://github.com/FlaxenBobcat/unraid-appdata-snapshot-backup/issues" icon="clone">
 
 <CHANGES>
+###2026.12.04e
+- Upgrading from 2026.12.04b keeps an existing off-site copy: it becomes a destination with its password and schedule
+- Changing both backup folders moves them one after the other in a single job; a move that can't start says so
+- Move refuses targets that are the same files or overlap on the actual disk (/mnt/user vs /mnt/diskN)
+- Off-site over HTTPS: pin a NAS's self-signed certificate (fingerprint shown to compare) instead of trusting any
+- Connection test gives up after 45 seconds instead of waiting on a server that never answers properly
+- Destination names escaped on the Status tab
+
 ###2026.12.04d
 - Live progress on the Status tab: current step, progress bar, data and files done, time left
 - Back up a single container's folder from the Status tab

@@ -24,7 +24,7 @@ and a restore tab, but it doesn't have to stop and restart every container to ge
 - **Automatic database dumps.** Database containers (PostgreSQL, MariaDB/MySQL, MongoDB) are found automatically and
   exported just before the snapshot while they keep running. New ones are added automatically, with a notification.
 - **Off-site copies, as many as you like.** Each location is its own password-protected repository over SFTP, S3
-  (including MinIO or Garage on a NAS at home, with self-signed certificates), Backblaze B2, a restic REST server,
+  (including MinIO or Garage on a NAS at home: its self-signed certificate can be pinned), Backblaze B2, a restic REST server,
   a USB disk or an rclone remote. Each has its own schedule, retention and upload limit. A step-by-step setup
   tests the connection before anything is created.
 - **Move backups to another disk.** Change the backup or archive folder and the plugin offers to move what's there:

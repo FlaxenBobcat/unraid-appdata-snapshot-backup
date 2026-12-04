@@ -148,7 +148,12 @@ switch ($action) {
     @chmod($secrets, 0600);
     $cur = is_file($settings) ? (json_decode(file_get_contents($settings), true) ?: []) : [];
     $list = $cur['destinations'] ?? []; $found = false;
-    foreach ($list as $i => $x) if (($x['id'] ?? '') === $id) { $list[$i] = $d; $found = true; }
+    unset($d['cacert']);   // only the backend sets this, when it pins a certificate
+    foreach ($list as $i => $x) if (($x['id'] ?? '') === $id) {
+      // keep a pinned certificate while the address and mode stay the same; otherwise it is fetched again on the next test
+      if (!empty($x['cacert']) && ($x['repo'] ?? '') === ($d['repo'] ?? '') && ($d['tls_mode'] ?? '') === 'pin') $d['cacert'] = $x['cacert'];
+      $list[$i] = $d; $found = true;
+    }
     if (!$found) $list[] = $d;
     $cur['destinations'] = array_values($list);
     file_put_contents($settings, json_encode($cur, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
@@ -195,11 +200,17 @@ switch ($action) {
     if ($job === 'external-sync') { asb_bg($dest ? ['external-sync', $dest] : ['external-sync']); out(['ok' => true]); }
     if ($job === 'external-test' || $job === 'external-init') out(['ok' => true, 'result' => json_decode(trim(asb([$job, $dest]) ?? ''), true)]);
     if ($job === 'external-keygen') out(json_decode(asb(['external-keygen']) ?: '{}', true));
-    if ($job === 'move') {
-      $what = ($_POST['what'] ?? '') === 'archive' ? 'archive' : 'repo';
-      $p = rtrim($_POST['path'] ?? '', '/');
-      if (!valid_rel($p) || strpos($p, '/mnt/') !== 0) out(['error' => 'The folder must be under /mnt'], 400);
-      asb_bg(['move', $what, $p]); out(['ok' => true]);
+    if ($job === 'move') {   // moves = [{what: repo|archive, path}], run one after the other in a single job
+      $moves = json_decode($_POST['moves'] ?? '', true);
+      if (!is_array($moves) || !$moves) $moves = [['what' => $_POST['what'] ?? '', 'path' => $_POST['path'] ?? '']];
+      $args = ['move'];
+      foreach ($moves as $m) {
+        $what = ($m['what'] ?? '') === 'archive' ? 'archive' : 'repo';
+        $p = rtrim($m['path'] ?? '', '/');
+        if (!valid_rel($p) || strpos($p, '/mnt/') !== 0) out(['error' => 'The folder must be under /mnt'], 400);
+        array_push($args, $what, $p);
+      }
+      asb_bg($args); out(['ok' => true]);
     }
     out(['error' => 'unknown job'], 400);
 

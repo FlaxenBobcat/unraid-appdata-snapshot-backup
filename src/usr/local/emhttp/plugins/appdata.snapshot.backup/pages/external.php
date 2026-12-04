@@ -170,9 +170,15 @@ function asbRenderConn() {
   (t.creds || []).forEach(c => { h += '<dl><dt><b>' + c[1] + ':</b></dt><dd><input type="password" autocomplete="off" data-env="' + c[0] + '"' + (c[2] ? ' data-optional' : '') +
     ' style="width:380px" placeholder="' + (have.indexOf(c[0]) >= 0 ? 'saved, leave empty to keep' : '') + '"></dd></dl>'; });
   if (t.tls) {
-    h += '<dl><dt><b>Self-signed certificate:</b></dt><dd><label><input type="checkbox" id="asbTls"' + (asbX.insecure_tls === 'yes' ? ' checked' : '') +
-      '> Trust it</label></dd></dl><blockquote class="inline_help"><p>Tick this only for your own NAS or server that uses a self-signed HTTPS certificate. ' +
-      'Not needed for <code>http://</code> addresses or for cloud providers.</p></blockquote>';
+    const mode = asbX.tls_mode || (asbX.insecure_tls === 'yes' ? 'insecure' : 'verify');
+    h += '<dl><dt><b>HTTPS certificate:</b></dt><dd><select id="asbTls">' +
+      [['verify', 'Check it normally'], ['pin', 'Pin this certificate (self-signed NAS)'], ['insecure', 'Trust any certificate']]
+        .map(o => '<option value="' + o[0] + '"' + (o[0] === mode ? ' selected' : '') + '>' + o[1] + '</option>').join('') +
+      '</select></dd></dl><blockquote class="inline_help"><p><b>Check it normally</b>: for cloud providers and servers with a real certificate.<br>' +
+      '<b>Pin this certificate</b>: for your own NAS with a self-signed certificate. The test fetches it once and shows its fingerprint; ' +
+      'compare that with the one on your NAS. After that only this exact certificate is accepted, so nobody can pretend to be your NAS.<br>' +
+      '<b>Trust any certificate</b>: last resort, if pinning fails because the certificate doesn\'t name this address. ' +
+      'Not needed for <code>http://</code> addresses.</p></blockquote>';
   }
   if (asbX.type === 'sftp') {
     h += '<dl><dt><b>SSH key:</b></dt><dd><button type="button" onclick="asbKeygen()">Show this server\'s key</button></dd></dl>' +
@@ -183,7 +189,7 @@ function asbRenderConn() {
   $('#asbConnFields').html(h); $('#asbConnMsg').empty(); $('#asbNext2').prop('disabled', !asbXTested);
   asbHelpIcons('#asbConnFields');
 }
-$('#asbConnFields').on('input change', 'input', function () { asbXTested = false; $('#asbNext2').prop('disabled', true); });
+$('#asbConnFields').on('input change', 'input, select', function () { asbXTested = false; $('#asbNext2').prop('disabled', true); });
 function asbKeygen() { asbPost('run', {job: 'external-keygen'}).done(function (k) { asbX.sftp_key = k.key; $('#asbPubKey').text(k.public); $('#asbPub').show(); }); }
 
 function asbWizTest() {
@@ -196,7 +202,8 @@ function asbWizTest() {
   if (missing) { $('#asbConnMsg').html('<span class="asb-fail">Fill in every field first.</span>'); return; }
   const repo = ASB_EXT[asbX.type].build(v);
   if (repo !== asbX.repo) asbX.initialized = 'no';
-  asbX.repo = repo; asbX.insecure_tls = $('#asbTls').is(':checked') ? 'yes' : 'no';
+  asbX.repo = repo;
+  if ($('#asbTls').length) { asbX.tls_mode = $('#asbTls').val(); asbX.insecure_tls = asbX.tls_mode === 'insecure' ? 'yes' : 'no'; }
   if (asbX.type === 'sftp' && !asbX.sftp_key) { $('#asbConnMsg').html('<span class="asb-fail">Click "Show this server\'s key" and add it to the other server first.</span>'); return; }
   $('#asbConnMsg').html('<i class="fa fa-spinner fa-spin"></i> Testing ' + asbEsc(repo) + ' ...');
   asbSaveDest({env: JSON.stringify(env)}).done(function () {
