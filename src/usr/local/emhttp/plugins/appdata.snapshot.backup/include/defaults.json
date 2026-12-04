@@ -1,0 +1,41 @@
+{
+  "enabled": "no",
+  "source_pool": "/mnt/cache",
+  "source_dir": "appdata",
+  "repo_path": "/mnt/user/backups/appdata-snapshot-backup/restic",
+  "cache_dir": "",
+  "backup_time": "03:00",
+  "keep_daily": 7,
+  "keep_weekly": 4,
+  "flash_enabled": "yes",
+  "check_enabled": "yes",
+  "check_parts": 4,
+  "check_weekday": 0,
+  "check_time": "05:00",
+  "archive_enabled": "yes",
+  "archive_path": "/mnt/user/backups/appdata-snapshot-backup/monthly",
+  "archive_day": 1,
+  "archive_time": "04:00",
+  "keep_archives": 3,
+  "notify": "warnings",
+  "hook_timeout": 3600,
+  "excludes": [],
+  "folders": {},
+  "db_dumps": [],
+  "hooks": {
+    "pre_run": "", "pre_snapshot": "", "post_snapshot": "", "post_backup": "", "post_run": "",
+    "pre_archive": "", "post_archive": ""
+  },
+  "external": {
+    "enabled": "no",
+    "repo": "",
+    "sftp_key": "",
+    "schedule": "weekly",
+    "weekday": 0,
+    "time": "06:00",
+    "keep_daily": 7,
+    "keep_weekly": 4,
+    "keep_monthly": 6,
+    "limit_upload": 0
+  }
+}

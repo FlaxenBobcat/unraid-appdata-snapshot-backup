@@ -1,0 +1,9 @@
+Menu="AppdataSnapshotBackup:2"
+Title="Status / Log"
+Tag="icon-log"
+Markdown="false"
+---
+<?php
+include '/usr/local/emhttp/plugins/appdata.snapshot.backup/pages/common.php';
+include '/usr/local/emhttp/plugins/appdata.snapshot.backup/pages/status.php';
+?>

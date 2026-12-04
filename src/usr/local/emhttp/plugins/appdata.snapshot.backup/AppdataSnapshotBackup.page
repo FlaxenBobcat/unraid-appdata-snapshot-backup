@@ -1,0 +1,6 @@
+Menu="Utilities"
+Type="xmenu"
+Title="Appdata Snapshot Backup"
+Icon="clone"
+Tabs="true"
+---

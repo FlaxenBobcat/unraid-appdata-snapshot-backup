@@ -1,0 +1,9 @@
+Menu="AppdataSnapshotBackup:3"
+Title="Restore"
+Tag="icon-u-restart"
+Markdown="false"
+---
+<?php
+include '/usr/local/emhttp/plugins/appdata.snapshot.backup/pages/common.php';
+include '/usr/local/emhttp/plugins/appdata.snapshot.backup/pages/restore.php';
+?>

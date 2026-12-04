@@ -1,0 +1,9 @@
+Menu="AppdataSnapshotBackup:4"
+Title="External"
+Tag="icon-share"
+Markdown="false"
+---
+<?php
+include '/usr/local/emhttp/plugins/appdata.snapshot.backup/pages/common.php';
+include '/usr/local/emhttp/plugins/appdata.snapshot.backup/pages/external.php';
+?>

@@ -1,0 +1,63 @@
+<?xml version='1.0' standalone='yes'?>
+<!DOCTYPE PLUGIN [
+<!ENTITY name      "appdata.snapshot.backup">
+<!ENTITY author    "FlaxenBobcat">
+<!ENTITY version   "2026.12.04">
+<!ENTITY md5       "80c8c4be5878b0f02d772add3c106688">
+<!ENTITY restic    "0.20.0">
+<!ENTITY resticSHA "0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7">
+<!ENTITY gitURL    "https://raw.githubusercontent.com/FlaxenBobcat/unraid-appdata-snapshot-backup/main">
+<!ENTITY pluginURL "&gitURL;/&name;.plg">
+<!ENTITY plgPATH   "/boot/config/plugins/&name;">
+<!ENTITY pkgNAME   "&name;-&version;-x86_64-1">
+<!ENTITY emhttp    "/usr/local/emhttp/plugins/&name;">
+]>
+<PLUGIN name="&name;" author="&author;" version="&version;" pluginURL="&pluginURL;" min="7.0.0"
+        support="https://github.com/FlaxenBobcat/unraid-appdata-snapshot-backup/issues" icon="clone">
+
+<CHANGES>
+###2026.12.04
+- First release: zero-downtime appdata backups from a btrfs snapshot with restic,
+  rotating weekly integrity check, monthly full archives, restore browser,
+  user script hooks, live database dumps and optional password-protected off-site copy.
+</CHANGES>
+
+<!-- plugin package -->
+<FILE Name="&plgPATH;/&pkgNAME;.txz" Run="upgradepkg --install-new">
+<URL>&gitURL;/archive/&pkgNAME;.txz</URL>
+<MD5>&md5;</MD5>
+</FILE>
+
+<!-- restic (official release, checksum verified) -->
+<FILE Name="&plgPATH;/restic-&restic;.bz2">
+<URL>https://github.com/restic/restic/releases/download/v&restic;/restic_&restic;_linux_amd64.bz2</URL>
+<SHA256>&resticSHA;</SHA256>
+</FILE>
+
+<FILE Run="/bin/bash">
+<INLINE>
+mkdir -p &emhttp;/bin
+bunzip2 -c &plgPATH;/restic-&restic;.bz2 > &emhttp;/bin/restic &amp;&amp; chmod 755 &emhttp;/bin/restic
+chmod 755 &emhttp;/scripts/asb
+ln -sf &emhttp;/scripts/asb /usr/local/sbin/asb
+# remove old package and restic downloads from the flash drive
+find &plgPATH; -maxdepth 1 -name '&name;-*.txz' ! -name '&pkgNAME;.txz' -delete
+find &plgPATH; -maxdepth 1 -name 'restic-*.bz2' ! -name 'restic-&restic;.bz2' -delete
+&emhttp;/scripts/asb update-cron >/dev/null
+echo ""
+echo "Appdata Snapshot Backup &version; installed (restic &restic;)."
+echo "Open Settings > Utilities > Appdata Snapshot Backup to configure it."
+</INLINE>
+</FILE>
+
+<FILE Run="/bin/bash" Method="remove">
+<INLINE>
+removepkg &pkgNAME; >/dev/null 2>&amp;1
+rm -f &plgPATH;/&name;.cron /usr/local/sbin/asb
+/usr/local/sbin/update_cron
+rm -rf &emhttp;
+rm -f &plgPATH;/*.txz &plgPATH;/restic-*.bz2
+echo "Appdata Snapshot Backup removed. Your settings and backups were left in place."
+</INLINE>
+</FILE>
+</PLUGIN>

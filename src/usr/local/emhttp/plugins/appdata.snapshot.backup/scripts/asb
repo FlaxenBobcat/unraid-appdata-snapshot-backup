@@ -1,0 +1,641 @@
+#!/bin/bash
+# Appdata Snapshot Backup - backend
+#
+# Zero-downtime appdata backups for Unraid:
+#   1. take a read-only btrfs snapshot of the pool that holds appdata (instant, nothing stops)
+#   2. back up appdata (and optionally the flash drive) from that snapshot with restic
+#   3. delete ONLY that snapshot
+#
+# Usage: asb <command> [options]   (run "asb help" for the list)
+
+set -o pipefail
+umask 077
+
+PLUGIN="appdata.snapshot.backup"
+PLUGDIR="/usr/local/emhttp/plugins/$PLUGIN"
+CFGDIR="/boot/config/plugins/$PLUGIN"
+SETTINGS="$CFGDIR/settings.json"
+SECRETS="$CFGDIR/secrets.json"
+STATUS="$CFGDIR/status.json"
+DEFAULTS="$PLUGDIR/include/defaults.json"
+STATE="/var/local/$PLUGIN"
+LOGDIR="/var/log/$PLUGIN"
+LOCK="/var/run/$PLUGIN.lock"
+MNT="/run/asb"                  # fixed path restic reads from, so every backup has the same paths
+NOTIFY="/usr/local/emhttp/webGui/scripts/notify"
+SNAP_RE='^/mnt/[A-Za-z0-9_.-]+/\.snapshots/asb-[0-9]{8}-[0-9]{6}-[a-z]+$'
+
+RESTIC="$PLUGDIR/bin/restic"
+[[ -x "$RESTIC" ]] || RESTIC="$(command -v restic 2>/dev/null)"
+
+mkdir -p "$STATE" "$LOGDIR" "$CFGDIR"
+
+# ---------------------------------------------------------------- config
+
+load_config() {
+  local user='{}'
+  [[ -s "$SETTINGS" ]] && user="$(cat "$SETTINGS")"
+  CONF="$(jq -s '.[0] * .[1]' "$DEFAULTS" <(echo "$user"))" || { echo "Invalid settings.json" >&2; exit 2; }
+}
+cfg() { jq -r "$1 // empty" <<<"$CONF"; }
+secret() { [[ -s "$SECRETS" ]] && jq -r "$1 // empty" "$SECRETS"; }
+
+# ---------------------------------------------------------------- logging / status / notify
+
+JOB=""; LOGFILE="/dev/null"; WARNINGS=0; ERRORS=0
+log()   { local lvl="$1"; shift; printf '[%s][%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$lvl" "$*" | tee -a "$LOGFILE" >&2; }
+info()  { log INFO "$@"; }
+warn()  { WARNINGS=$((WARNINGS+1)); log WARN "$@"; }
+error() { ERRORS=$((ERRORS+1)); log ERROR "$@"; }
+
+start_log() {
+  JOB="$1"
+  LOGFILE="$LOGDIR/$JOB-$(date +%Y%m%d-%H%M%S).log"
+  : > "$LOGFILE"
+  ln -sfn "$LOGFILE" "$LOGDIR/$JOB.latest"
+  ln -sfn "$LOGFILE" "$LOGDIR/current.log"
+  # keep the 30 newest logs per job
+  ls -1t "$LOGDIR/$JOB"-*.log 2>/dev/null | tail -n +31 | xargs -r rm -f --
+  JOB_START=$(date +%s)
+}
+
+set_status() {   # set_status <job> <result> <message> [extra-json]
+  local extra="$4" tmp
+  [[ -n "$extra" ]] || extra="{}"
+  tmp="$(mktemp)"
+  [[ -s "$STATUS" ]] || echo '{}' > "$STATUS"
+  jq --arg j "$1" --arg r "$2" --arg m "$3" --argjson s "${JOB_START:-0}" --argjson e "$(date +%s)" \
+     --arg log "$LOGFILE" --argjson x "$extra" \
+     '.[$j] = ({result:$r, message:$m, start:$s, end:$e, log:$log} + $x)' "$STATUS" > "$tmp" && cat "$tmp" > "$STATUS"
+  rm -f "$tmp"
+}
+
+notify() {   # notify <normal|warning|alert> <subject> <description>
+  local level; level="$(cfg .notify)"
+  case "$level:$1" in
+    none:*) return ;;
+    errors:normal|errors:warning) return ;;
+    warnings:normal) return ;;
+  esac
+  [[ -x "$NOTIFY" ]] && "$NOTIFY" -e "Appdata Snapshot Backup" -s "$2" -d "$3" -i "$1" -l "/Settings/AppdataSnapshotBackup" >/dev/null 2>&1
+}
+
+# ---------------------------------------------------------------- locking
+
+take_lock() {   # take_lock <wait-seconds>
+  exec 9>"$LOCK"
+  if ! flock -w "${1:-0}" 9; then
+    echo "Another Appdata Snapshot Backup job is running." >&2
+    exit 75
+  fi
+  echo "$JOB $$" >&9
+}
+
+# ---------------------------------------------------------------- helpers
+
+need_restic() { [[ -x "$RESTIC" ]] || { error "restic is not installed"; return 1; }; }
+
+# a path like /mnt/disk6/x or /mnt/user/x must sit on a mounted filesystem, otherwise we'd write into RAM
+on_mounted_fs() {
+  local p="$1" top
+  top="$(echo "$p" | cut -d/ -f1-3)"
+  [[ "$p" == /mnt/* ]] && mountpoint -q "$top"
+}
+
+REPO=""; CACHE=""
+setup_repo_vars() {
+  REPO="$(cfg .repo_path)"
+  CACHE="$(cfg .cache_dir)"
+  setup_src_vars
+  [[ -n "$CACHE" ]] || CACHE="$POOL/.asb-cache"
+}
+r() { "$RESTIC" -r "$REPO" --insecure-no-password --cache-dir "$CACHE" "$@"; }
+
+ensure_repo() {
+  setup_repo_vars
+  [[ -n "$REPO" ]] || { error "No restic repository path set"; return 1; }
+  on_mounted_fs "$REPO" || { error "Repository path $REPO is not on a mounted disk or share (is the array started?)"; return 1; }
+  if [[ ! -f "$REPO/config" ]]; then
+    info "Creating new restic repository at $REPO (no password)"
+    mkdir -p "$REPO" "$CACHE" || return 1
+    r init >>"$LOGFILE" 2>&1 || { error "restic init failed"; return 1; }
+  fi
+  mkdir -p "$CACHE"
+}
+
+dsize() { local v; v="$(du -sb "$1" 2>/dev/null | cut -f1)"; echo "${v:-0}"; }
+human() { numfmt --to=iec --suffix=B "${1:-0}" 2>/dev/null || echo "${1:-0}B"; }
+
+# ---------------------------------------------------------------- hooks
+
+run_hook() {   # run_hook <name>   (pre_run, pre_snapshot, post_snapshot, post_backup, post_run, pre_archive, post_archive)
+  local script; script="$(cfg ".hooks.$1")"
+  [[ -n "$script" ]] || return 0
+  if [[ ! -f "$script" ]]; then
+    warn "Hook '$1': script $script does not exist, skipping"
+    return 0
+  fi
+  info "Hook '$1': running $script"
+  ASB_JOB="$JOB" ASB_HOOK="$1" ASB_SNAPSHOT="${SNAP:-}" ASB_RESULT="${RESULT:-}" \
+    timeout "$(cfg .hook_timeout)" bash "$script" >>"$LOGFILE" 2>&1
+  local rc=$?
+  [[ $rc -eq 0 ]] || warn "Hook '$1' exited with code $rc"
+  return 0
+}
+
+# ---------------------------------------------------------------- snapshot
+
+SNAP=""; POOL=""; SRC=""
+setup_src_vars() { POOL="$(cfg .source_pool)"; POOL="${POOL%/}"; SRC="$(cfg .source_dir)"; }
+
+delete_snapshot() {   # only ever deletes a path that looks exactly like one of ours AND is a subvolume
+  local s="$1"
+  [[ "$s" =~ $SNAP_RE ]] || { error "Refusing to delete $s: not an asb snapshot path"; return 1; }
+  btrfs subvolume show "$s" >/dev/null 2>&1 || { error "Refusing to delete $s: not a btrfs subvolume"; return 1; }
+  btrfs subvolume delete "$s" >>"$LOGFILE" 2>&1 && info "Deleted snapshot $s"
+}
+
+cleanup_stale_snapshots() {   # we hold the lock, so any asb-* snapshot left over is from a crashed run
+  local s
+  for s in "$POOL"/.snapshots/asb-*; do
+    [[ -e "$s" ]] || continue
+    warn "Removing leftover snapshot from an earlier run: $s"
+    delete_snapshot "$s"
+  done
+}
+
+take_snapshot() {
+  setup_src_vars
+  [[ "$(stat -f -c %T "$POOL" 2>/dev/null)" == "btrfs" ]] || { error "$POOL is not a btrfs pool"; return 1; }
+  [[ -d "$POOL/$SRC" ]] || { error "$POOL/$SRC does not exist"; return 1; }
+  mkdir -p "$POOL/.snapshots"
+  cleanup_stale_snapshots
+  SNAP="$POOL/.snapshots/asb-$(date +%Y%m%d-%H%M%S)-$JOB"
+  btrfs subvolume snapshot -r "$POOL" "$SNAP" >>"$LOGFILE" 2>&1 || { error "Snapshot of $POOL failed"; SNAP=""; return 1; }
+  info "Snapshot taken: $SNAP"
+  mkdir -p "$MNT/$SRC"
+  umount "$MNT/$SRC" 2>/dev/null
+  mount --bind "$SNAP/$SRC" "$MNT/$SRC" || { error "Could not mount snapshot"; return 1; }
+}
+
+release_snapshot() {
+  [[ -n "$SRC" ]] && mountpoint -q "$MNT/$SRC" && umount "$MNT/$SRC"
+  [[ -n "$SNAP" ]] && delete_snapshot "$SNAP"
+  SNAP=""
+}
+
+# ---------------------------------------------------------------- excludes
+
+# Excludes are stored relative to the appdata folder, e.g. "Plex-Media-Server/Library/.../Cache"
+exclude_list() {
+  { cfg '.excludes[]?'
+    jq -r '.folders // {} | to_entries[] | select(.value.skip == "yes") | .key' <<<"$CONF"
+    jq -r '.folders // {} | to_entries[] | .key as $k | (.value.exclude // [])[] | "\($k)/\(.)"' <<<"$CONF"
+  } | sed '/^\s*$/d'
+}
+
+# ---------------------------------------------------------------- database dumps
+
+db_dumps() {
+  local n i c engine user out dir
+  n="$(jq '.db_dumps | length' <<<"$CONF")"
+  [[ "$n" -gt 0 ]] || return 0
+  setup_src_vars
+  dir="$POOL/$SRC/.asb-dumps"; mkdir -p "$dir"
+  for ((i=0; i<n; i++)); do
+    c="$(jq -r ".db_dumps[$i].container" <<<"$CONF")"
+    engine="$(jq -r ".db_dumps[$i].engine" <<<"$CONF")"
+    user="$(jq -r ".db_dumps[$i].user // empty" <<<"$CONF")"
+    out="$dir/$c.sql.zst"
+    if [[ "$(docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null)" != "true" ]]; then
+      warn "Database dump: container $c is not running, skipping"; continue
+    fi
+    info "Database dump: $c ($engine)"
+    case "$engine" in
+      postgres) docker exec "$c" pg_dumpall -U "${user:-postgres}" ;;
+      mariadb|mysql) docker exec "$c" sh -c 'P="${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}"; if command -v mariadb-dump >/dev/null; then exec mariadb-dump --all-databases --single-transaction -uroot -p"$P"; else exec mysqldump --all-databases --single-transaction -uroot -p"$P"; fi' ;;
+      *) warn "Database dump: unknown engine '$engine' for $c"; continue ;;
+    esac 2>>"$LOGFILE" | zstd -q -T0 -o "$out.tmp" -f
+    if [[ $? -eq 0 && -s "$out.tmp" ]]; then mv -f "$out.tmp" "$out"; info "Database dump written: $out ($(human "$(stat -c %s "$out")"))"
+    else rm -f "$out.tmp"; warn "Database dump of $c failed (previous dump kept)"; fi
+  done
+}
+
+# ---------------------------------------------------------------- backup (daily)
+
+cmd_backup() {
+  local wait=0; [[ "$1" == "--scheduled" ]] && wait=21600
+  load_config
+  start_log backup
+  take_lock "$wait"
+  RESULT="running"; set_status backup running "Backup running"
+  trap 'release_snapshot; set_status backup failed "Interrupted"; exit 1' INT TERM
+
+  info "=== Appdata Snapshot Backup: daily backup ==="
+  need_restic || { finish_backup; return; }
+  run_hook pre_run
+  db_dumps
+  run_hook pre_snapshot
+  if ! take_snapshot; then finish_backup; return; fi
+  run_hook post_snapshot
+  ensure_repo || { release_snapshot; finish_backup; return; }
+
+  local ex="$STATE/excludes.txt" summ="$STATE/backup-summary.json" rc
+  exclude_list | sed "s#^#$MNT/$SRC/#" > "$ex"
+  info "Backing up $POOL/$SRC (from snapshot) to $REPO"
+  r backup "$MNT/$SRC" --host "$(hostname)" --tag asb --tag appdata --exclude-file "$ex" --one-file-system --json \
+    2>>"$LOGFILE" | jq -c 'select(.message_type=="summary" or .message_type=="error")' > "$summ"
+  rc=$?
+  ADDED="$(jq -s '[.[]|select(.message_type=="summary")][0].data_added // 0' "$summ")"
+  jq -r 'select(.message_type=="error") | "restic: \(.error.message // .error) \(.item // "")"' "$summ" | head -20 | while read -r l; do log WARN "$l"; done
+  if [[ $rc -eq 0 ]]; then info "Appdata backed up, $(human "$ADDED") of new data"
+  elif [[ $rc -eq 3 ]]; then warn "Appdata backed up, but some files could not be read (see log)"
+  else error "restic backup of appdata failed (exit $rc)"; fi
+
+  release_snapshot
+
+  if [[ "$(cfg .flash_enabled)" == "yes" ]]; then
+    info "Backing up flash drive /boot"
+    r backup /boot --host "$(hostname)" --tag asb --tag flash --exclude /boot/previous --exclude '/boot/System Volume Information' --quiet >>"$LOGFILE" 2>&1 \
+      || error "Flash drive backup failed"
+  fi
+
+  info "Applying retention: keep $(cfg .keep_daily) daily, $(cfg .keep_weekly) weekly"
+  r forget --tag asb --group-by host,paths --keep-daily "$(cfg .keep_daily)" --keep-weekly "$(cfg .keep_weekly)" --prune >>"$LOGFILE" 2>&1 \
+    || warn "restic forget/prune reported a problem"
+
+  run_hook post_backup
+  REPO_SIZE="$(dsize "$REPO")"
+  finish_backup
+
+  if [[ "$(cfg .external.enabled)" == "yes" && "$(cfg .external.schedule)" == "after_backup" && $ERRORS -eq 0 ]]; then
+    flock -u 9
+    "$0" external-sync --scheduled
+  fi
+}
+
+finish_backup() {
+  local dur=$(( $(date +%s) - JOB_START ))
+  if [[ $ERRORS -gt 0 ]]; then RESULT="failed"
+    set_status backup failed "$ERRORS error(s), $WARNINGS warning(s)" "{\"added\":${ADDED:-0}}"
+    notify alert "Appdata backup FAILED" "$ERRORS error(s). Check the log: $LOGFILE"
+  elif [[ $WARNINGS -gt 0 ]]; then RESULT="warning"
+    set_status backup warning "Finished with $WARNINGS warning(s)" "{\"added\":${ADDED:-0},\"repo_size\":${REPO_SIZE:-0}}"
+    notify warning "Appdata backup finished with warnings" "$WARNINGS warning(s). Check the log: $LOGFILE"
+  else RESULT="success"
+    set_status backup success "Backup OK, $(human "${ADDED:-0}") new data" "{\"added\":${ADDED:-0},\"repo_size\":${REPO_SIZE:-0}}"
+    notify normal "Appdata backup OK" "$(human "${ADDED:-0}") of new data in $((dur/60)) min"
+  fi
+  info "=== Finished: $RESULT in $((dur/60))m$((dur%60))s ==="
+  run_hook post_run
+}
+
+# ---------------------------------------------------------------- integrity check (weekly, rotating subset)
+
+cmd_check() {
+  local wait=0; [[ "$1" == "--scheduled" ]] && wait=21600
+  load_config; start_log check; take_lock "$wait"
+  set_status check running "Check running"
+  need_restic && ensure_repo || { set_status check failed "Repository not available"; notify alert "Backup check FAILED" "Repository not available"; return 1; }
+  local parts n week
+  parts="$(cfg .check_parts)"; week="$(date +%V)"
+  n=$(( (10#$week % parts) + 1 ))
+  info "=== Integrity check: reading part $n of $parts of all backup data ==="
+  if r check --read-data-subset="$n/$parts" >>"$LOGFILE" 2>&1; then
+    info "Check passed"; set_status check success "Part $n/$parts verified"
+    notify normal "Backup check OK" "Part $n of $parts of the backup data verified"
+  else
+    error "Check FAILED"; set_status check failed "Part $n/$parts: errors found"
+    notify alert "Backup check FAILED" "restic found problems in the repository. Check the log: $LOGFILE"
+  fi
+}
+
+# ---------------------------------------------------------------- monthly full archive
+
+cmd_archive() {
+  local wait=0 force=0
+  for a in "$@"; do [[ "$a" == "--scheduled" ]] && wait=21600; [[ "$a" == "--force" ]] && force=1; done
+  load_config; start_log archive; take_lock "$wait"
+  set_status archive running "Monthly archive running"
+  trap 'release_snapshot; set_status archive failed "Interrupted"; exit 1' INT TERM
+  local base month dest tmp
+  base="$(cfg .archive_path)"; month="$(date +%Y-%m)"; dest="$base/$month"; tmp="$base/.$month.partial"
+  info "=== Monthly full archive: $dest ==="
+  if ! on_mounted_fs "$base"; then error "Archive path $base is not on a mounted disk or share"; finish_archive; return; fi
+  if [[ -d "$dest" && $force -eq 0 ]]; then info "Archive for $month already exists, nothing to do"; set_status archive success "Already done for $month"; return; fi
+
+  run_hook pre_archive
+  db_dumps
+  take_snapshot || { finish_archive; return; }
+  mkdir -p "$tmp" && find "$tmp" -mindepth 1 -maxdepth 1 -name '*.tar.zst' -delete
+
+  local ex="$STATE/archive-excludes.txt" item name loose=()
+  exclude_list > "$ex"
+  shopt -s dotglob nullglob
+  for item in "$MNT/$SRC"/*; do
+    name="$(basename "$item")"
+    if jq -e --arg n "$name" '.folders[$n].skip == "yes"' <<<"$CONF" >/dev/null; then info "Skipping $name"; continue; fi
+    if [[ -d "$item" ]]; then
+      info "Archiving $name"
+      if tar -C "$MNT/$SRC" --anchored --exclude-from="$ex" -cf - "$name" 2>>"$LOGFILE" | zstd -q -T0 -3 -o "$tmp/$name.tar.zst" -f \
+         && zstd -t -q "$tmp/$name.tar.zst"; then :; else error "Archiving $name failed"; fi
+    else loose+=("$name"); fi
+  done
+  shopt -u dotglob nullglob
+  if [[ ${#loose[@]} -gt 0 ]]; then
+    tar -C "$MNT/$SRC" -cf - "${loose[@]}" 2>>"$LOGFILE" | zstd -q -T0 -o "$tmp/_loose-files.tar.zst" -f || error "Archiving loose files failed"
+  fi
+  release_snapshot
+
+  if [[ "$(cfg .flash_enabled)" == "yes" ]]; then
+    info "Archiving flash drive"
+    tar -C / --exclude=boot/previous -cf - boot 2>>"$LOGFILE" | zstd -q -T0 -o "$tmp/_flash.tar.zst" -f && zstd -t -q "$tmp/_flash.tar.zst" || error "Flash archive failed"
+  fi
+
+  if [[ $ERRORS -eq 0 ]]; then
+    rm -rf -- "${dest:?}.old" 2>/dev/null; [[ -d "$dest" ]] && mv "$dest" "$dest.old"
+    mv "$tmp" "$dest" && rm -rf -- "${dest:?}.old" 2>/dev/null
+    info "Archive complete: $(du -sh "$dest" | cut -f1)"
+    prune_archives "$base"
+  else
+    warn "Archive had errors, keeping partial copy at $tmp and not removing older archives"
+  fi
+  run_hook post_archive
+  finish_archive
+}
+
+prune_archives() {
+  local base="$1" keep d
+  keep="$(cfg .keep_archives)"
+  ls -1d "$base"/[0-9][0-9][0-9][0-9]-[0-9][0-9] 2>/dev/null | sort -r | tail -n +"$((keep+1))" | while read -r d; do
+    [[ "$(basename "$d")" =~ ^[0-9]{4}-[0-9]{2}$ ]] || continue
+    info "Removing old monthly archive $d"
+    rm -rf -- "$d"
+  done
+}
+
+finish_archive() {
+  if [[ $ERRORS -gt 0 ]]; then set_status archive failed "$ERRORS error(s)"; notify alert "Monthly archive FAILED" "Check the log: $LOGFILE"
+  elif [[ $WARNINGS -gt 0 ]]; then set_status archive warning "$WARNINGS warning(s)"; notify warning "Monthly archive finished with warnings" "Check the log: $LOGFILE"
+  else set_status archive success "Archive OK"; notify normal "Monthly archive OK" "Full archive written"; fi
+}
+
+# ---------------------------------------------------------------- external (off-site) copy
+
+xr() {   # restic against the external repo, with its password and credentials
+  local pwf; pwf="$(mktemp -p "$STATE")"
+  secret .password > "$pwf"
+  local -a envs=() args=()
+  while IFS= read -r kv; do [[ -n "$kv" ]] && envs+=("$kv"); done < <(secret '.env // {} | to_entries[] | "\(.key)=\(.value)"')
+  local key; key="$(cfg .external.sftp_key)"
+  [[ -n "$key" ]] && args+=(-o "sftp.args=-i $key -o StrictHostKeyChecking=accept-new")
+  local lim; lim="$(cfg .external.limit_upload)"
+  [[ -n "$lim" && "$lim" != "0" ]] && args+=(--limit-upload "$lim")
+  env "${envs[@]}" RESTIC_PASSWORD_FILE="$pwf" "$RESTIC" -r "$(cfg .external.repo)" --cache-dir "$CACHE-external" "${args[@]}" "$@"
+  local rc=$?; rm -f "$pwf"; return $rc
+}
+
+cmd_external() {   # external-test | external-init | external-sync
+  local sub="$1" wait=0; [[ "$2" == "--scheduled" ]] && wait=21600
+  load_config; start_log "external"; take_lock "$wait"; setup_repo_vars
+  [[ -n "$(cfg .external.repo)" ]] || { error "No external repository configured"; return 1; }
+  [[ -n "$(secret .password)" ]] || { error "External backups need a password; set one in the External tab"; return 1; }
+  case "$sub" in
+    test)
+      if xr cat config >/dev/null 2>>"$LOGFILE"; then info "External repository reachable"; echo "OK: repository reachable and password correct"
+      else error "Cannot open external repository"; echo "FAILED: see log $LOGFILE"; return 1; fi ;;
+    init)
+      info "Initialising external repository $(cfg .external.repo)"
+      xr init --from-repo "$REPO" --from-insecure-no-password --copy-chunker-params >>"$LOGFILE" 2>&1 \
+        && { info "External repository created"; echo "OK"; } || { error "External init failed"; echo "FAILED: see log $LOGFILE"; return 1; } ;;
+    sync)
+      set_status external running "Off-site copy running"
+      info "=== Copying backups to external repository ==="
+      if xr copy --from-repo "$REPO" --from-insecure-no-password --tag asb >>"$LOGFILE" 2>&1; then
+        xr forget --tag asb --group-by host,paths --keep-daily "$(cfg .external.keep_daily)" --keep-weekly "$(cfg .external.keep_weekly)" \
+          --keep-monthly "$(cfg .external.keep_monthly)" --prune >>"$LOGFILE" 2>&1 || warn "External forget/prune reported a problem"
+        set_status external success "Off-site copy OK"; notify normal "Off-site copy OK" "Backups copied to the external repository"
+      else
+        error "Off-site copy failed"; set_status external failed "Copy failed"
+        notify alert "Off-site copy FAILED" "Check the log: $LOGFILE"
+      fi ;;
+    *) echo "unknown external command" >&2; return 2 ;;
+  esac
+}
+
+# ---------------------------------------------------------------- browse (used by the web UI, JSON output)
+
+cmd_points() {   # all restore points: restic snapshots + monthly archives
+  load_config; setup_repo_vars
+  local snaps='[]' arch='[]' base d
+  if [[ -f "$REPO/config" ]]; then
+    snaps="$(r snapshots --tag asb --json --no-lock 2>/dev/null | jq '[.[] | {id: .short_id, time, tags, paths}]' 2>/dev/null)" || snaps='[]'
+  fi
+  base="$(cfg .archive_path)"
+  if [[ -d "$base" ]]; then
+    arch="$(for d in $(ls -1d "$base"/[0-9][0-9][0-9][0-9]-[0-9][0-9] 2>/dev/null | sort -r); do
+      jq -n --arg m "$(basename "$d")" --argjson s "$(dsize "$d")" \
+         --argjson f "$(ls -1 "$d" | jq -R . | jq -s .)" '{month:$m, size:$s, files:$f}'; done | jq -s .)"
+  fi
+  jq -n --argjson s "${snaps:-[]}" --argjson a "${arch:-[]}" '{snapshots:$s, archives:$a}'
+}
+
+cmd_ls() {   # ls <snapshot-id> <relative path under the backup root, e.g. appdata/binhex-sonarr>
+  load_config; setup_repo_vars
+  local id="$1" rel="${2#/}" path
+  case "$rel" in flash|flash/*) path="/boot${rel#flash}" ;; *) path="$MNT/$rel" ;; esac
+  r ls --json --no-lock "$id" "$path" 2>/dev/null \
+    | jq -c --arg p "$path" 'select((.struct_type=="node" or .message_type=="node") and .path != $p) | {name, type, size: (.size // 0), mtime}' | jq -s .
+}
+
+# ---------------------------------------------------------------- restore
+
+containers_using() {   # names of containers with a volume inside appdata/<folder>
+  local folder="$1" c
+  for c in $(docker ps -a --format '{{.Names}}'); do
+    docker inspect -f '{{range .Mounts}}{{.Source}}{{"\n"}}{{end}}' "$c" 2>/dev/null \
+      | grep -qE "^/mnt/(user|$(basename "$POOL"))/$SRC/$folder(/|$)" && echo "$c"
+  done
+}
+
+cmd_restore() {
+  # restore --from restic --snapshot ID --path appdata/<folder>[/sub] --mode folder --target DIR
+  # restore --from archive --archive YYYY-MM --path appdata/<folder>[/sub] --mode folder|replace [--target DIR]
+  local from="" id="" month="" rel="" mode="folder" target=""
+  while [[ $# -gt 0 ]]; do case "$1" in
+    --from) from="$2"; shift 2;; --snapshot) id="$2"; shift 2;; --archive) month="$2"; shift 2;;
+    --path) rel="${2#/}"; shift 2;; --mode) mode="$2"; shift 2;; --target) target="$2"; shift 2;;
+    *) echo "unknown option $1" >&2; return 2;; esac; done
+  load_config; start_log restore; take_lock 0; setup_src_vars; setup_repo_vars
+  set_status restore running "Restoring $rel"
+  [[ "$rel" == *..* || -z "$rel" ]] && { error "Invalid path"; set_status restore failed "Invalid path"; return 2; }
+
+  local folder sub ts stage
+  ts="$(date +%Y%m%d-%H%M%S)"
+  if [[ "$rel" == flash* ]]; then
+    [[ "$mode" == "replace" ]] && { error "The flash drive can only be restored to a folder"; set_status restore failed "Flash: folder mode only"; return 2; }
+  else
+    rel="${rel#"$SRC"/}"; folder="${rel%%/*}"; sub="${rel#"$folder"}"; sub="${sub#/}"
+  fi
+
+  if [[ "$mode" == "replace" ]]; then
+    [[ -z "$sub" ]] || { error "Replace mode works on a whole container folder only"; set_status restore failed "Replace needs a whole folder"; return 2; }
+    stage="$POOL/$SRC/.asb-restore-$folder-$ts"
+  else
+    [[ -n "$target" ]] || { error "--target is required in folder mode"; return 2; }
+    on_mounted_fs "$target" || { error "Target $target is not on a mounted disk or share"; set_status restore failed "Bad target"; return 2; }
+    stage="$target"
+  fi
+  mkdir -p "$stage"
+
+  info "=== Restore: $rel from ${id:-$month} (mode: $mode) ==="
+  local ok=1
+  if [[ "$from" == "restic" ]]; then
+    local path type
+    if [[ "$rel" == flash* ]]; then path="/boot${rel#flash}"; else path="$MNT/$SRC/$rel"; fi
+    type="$(r ls --json --no-lock "$id" "$path" 2>/dev/null | jq -r --arg p "$path" 'select(.path==$p) | .type' | head -1)"
+    [[ -n "$type" ]] || { error "$rel not found in snapshot $id"; ok=0; }
+    if [[ $ok -eq 1 && "$type" == "dir" ]]; then
+      local dst="$stage"; [[ "$mode" == "folder" ]] && dst="$stage/$(basename "$rel")"
+      r restore "$id:$path" --target "$dst" >>"$LOGFILE" 2>&1 || ok=0
+    elif [[ $ok -eq 1 ]]; then
+      r restore "$id:$(dirname "$path")" --include "/$(basename "$path")" --target "$stage" >>"$LOGFILE" 2>&1 || ok=0
+    fi
+  elif [[ "$from" == "archive" ]]; then
+    local file="$(cfg .archive_path)/$month/$folder.tar.zst"
+    [[ "$rel" == flash* ]] && file="$(cfg .archive_path)/$month/_flash.tar.zst"
+    [[ -f "$file" ]] || { error "Archive file $file not found"; ok=0; }
+    if [[ $ok -eq 1 ]]; then
+      if [[ "$mode" == "replace" ]]; then
+        tar -I zstd -xf "$file" -C "$stage" >>"$LOGFILE" 2>&1 && mv "$stage/$folder" "$stage.tmp" && rmdir "$stage" && mv "$stage.tmp" "$stage" || ok=0
+      elif [[ "$rel" == flash* ]]; then
+        tar -I zstd -xf "$file" -C "$stage" "boot${rel#flash}" >>"$LOGFILE" 2>&1 || ok=0
+      else
+        tar -I zstd -xf "$file" -C "$stage" "$rel" >>"$LOGFILE" 2>&1 || ok=0
+      fi
+    fi
+  else error "--from must be restic or archive"; ok=0; fi
+
+  if [[ $ok -ne 1 ]]; then
+    error "Restore failed"
+    [[ "$mode" == "replace" && -d "$stage" ]] && rm -rf -- "${stage:?}"
+    set_status restore failed "Restore of $rel failed"; notify alert "Restore FAILED" "$rel: check the log"; return 1
+  fi
+
+  if [[ "$mode" == "replace" ]]; then
+    local live="$POOL/$SRC/$folder" c running=()
+    for c in $(containers_using "$folder"); do
+      [[ "$(docker inspect -f '{{.State.Running}}' "$c")" == "true" ]] && running+=("$c")
+    done
+    [[ ${#running[@]} -gt 0 ]] && { info "Stopping: ${running[*]}"; docker stop "${running[@]}" >>"$LOGFILE" 2>&1; }
+    if [[ -e "$live" ]]; then mv "$live" "$live.before-restore-$ts" && info "Current data kept as $live.before-restore-$ts"; fi
+    mv "$stage" "$live"
+    [[ ${#running[@]} -gt 0 ]] && { info "Starting: ${running[*]}"; docker start "${running[@]}" >>"$LOGFILE" 2>&1; }
+    info "Restored $folder in place"
+    set_status restore success "Replaced $folder (old data kept as $folder.before-restore-$ts)"
+  else
+    info "Restored to $stage"
+    set_status restore success "Restored $rel to $stage"
+  fi
+  notify normal "Restore finished" "$rel restored"
+}
+
+cmd_download() {   # stream a tar of a path from a snapshot to stdout (used by the web UI)
+  load_config; setup_repo_vars; setup_src_vars
+  local id="$1" rel="${2#/}" path
+  [[ "$rel" == *..* ]] && exit 2
+  case "$rel" in flash|flash/*) path="/boot${rel#flash}" ;; *) path="$MNT/$rel" ;; esac
+  r dump --no-lock --archive tar "$id" "$path"
+}
+
+# ---------------------------------------------------------------- status / validation / cron
+
+cmd_status() {
+  load_config; setup_repo_vars
+  local running="" base
+  if ! flock -n "$LOCK" true 2>/dev/null; then running="$(cat "$LOCK" 2>/dev/null)"; fi
+  base="$(cfg .archive_path)"
+  jq -n --argjson st "$( [[ -s "$STATUS" ]] && cat "$STATUS" || echo '{}')" \
+        --arg running "$running" \
+        --arg repo "$REPO" --argjson repo_size "$(dsize "$REPO")" \
+        --arg repo_free "$(df -B1 --output=avail "$REPO" 2>/dev/null | tail -1 | tr -d ' ')" \
+        --arg archive "$base" --argjson archive_size "$(dsize "$base")" \
+        --arg archive_free "$(df -B1 --output=avail "$base" 2>/dev/null | tail -1 | tr -d ' ')" \
+        --arg restic "$("$RESTIC" version 2>/dev/null | awk '{print $2}')" \
+        '{jobs:$st, running:$running, repo:{path:$repo, size:$repo_size, free:($repo_free|tonumber? // 0)},
+          archive:{path:$archive, size:$archive_size, free:($archive_free|tonumber? // 0)}, restic:$restic}'
+}
+
+cmd_validate() {   # problems the settings page should show
+  load_config; setup_src_vars; setup_repo_vars
+  local h p
+  {
+    [[ -x "$RESTIC" ]] || echo "restic is not installed"
+    [[ "$(stat -f -c %T "$POOL" 2>/dev/null)" == "btrfs" ]] || echo "$POOL is not a btrfs pool: snapshots are not possible"
+    [[ -d "$POOL/$SRC" ]] || echo "$POOL/$SRC does not exist"
+    on_mounted_fs "$REPO" || echo "Repository path $REPO is not on a mounted disk or share"
+    [[ "$(cfg .archive_enabled)" == "yes" ]] && ! on_mounted_fs "$(cfg .archive_path)" && echo "Archive path $(cfg .archive_path) is not on a mounted disk or share"
+    for h in pre_run pre_snapshot post_snapshot post_backup post_run pre_archive post_archive; do
+      p="$(cfg ".hooks.$h")"; [[ -n "$p" && ! -f "$p" ]] && echo "Hook $h: $p does not exist"
+    done
+    [[ "$(cfg .external.enabled)" == "yes" && -z "$(secret .password)" ]] && echo "External copy is enabled but has no password"
+  } | jq -R . | jq -s .
+}
+
+cmd_update_cron() {
+  load_config
+  local cron="$CFGDIR/$PLUGIN.cron" me="$PLUGDIR/scripts/asb" t h m
+  {
+    echo "# Appdata Snapshot Backup (generated, edit in Settings > Appdata Snapshot Backup)"
+    if [[ "$(cfg .enabled)" == "yes" ]]; then
+      t="$(cfg .backup_time)"; h="${t%%:*}"; m="${t##*:}"
+      echo "$((10#$m)) $((10#$h)) * * * $me backup --scheduled >/dev/null 2>&1"
+    fi
+    if [[ "$(cfg .check_enabled)" == "yes" ]]; then
+      t="$(cfg .check_time)"; h="${t%%:*}"; m="${t##*:}"
+      echo "$((10#$m)) $((10#$h)) * * $(cfg .check_weekday) $me check --scheduled >/dev/null 2>&1"
+    fi
+    if [[ "$(cfg .archive_enabled)" == "yes" ]]; then
+      t="$(cfg .archive_time)"; h="${t%%:*}"; m="${t##*:}"
+      echo "$((10#$m)) $((10#$h)) $(cfg .archive_day) * * $me archive --scheduled >/dev/null 2>&1"
+    fi
+    if [[ "$(cfg .external.enabled)" == "yes" && "$(cfg .external.schedule)" == "weekly" ]]; then
+      t="$(cfg .external.time)"; h="${t%%:*}"; m="${t##*:}"
+      echo "$((10#$m)) $((10#$h)) * * $(cfg .external.weekday) $me external-sync --scheduled >/dev/null 2>&1"
+    fi
+  } > "$cron"
+  /usr/local/sbin/update_cron
+  cat "$cron"
+}
+
+usage() {
+  cat <<EOF
+Appdata Snapshot Backup
+
+  asb backup                 snapshot the pool, back up appdata (+ flash) with restic, delete the snapshot
+  asb check                  verify a rotating part of the backup data (1/N each week)
+  asb archive [--force]      monthly full .tar.zst archive per folder, from a snapshot
+  asb restore ...            restore a folder or file (see the Restore tab, or the README)
+  asb points                 list restore points (JSON)
+  asb ls <id> <path>         list a folder inside a restic snapshot (JSON)
+  asb external-test|external-init|external-sync
+  asb status | validate | update-cron
+EOF
+}
+
+case "$1" in
+  backup)        shift; cmd_backup "$@" ;;
+  check)         shift; cmd_check "$@" ;;
+  archive)       shift; cmd_archive "$@" ;;
+  restore)       shift; cmd_restore "$@" ;;
+  download)      shift; cmd_download "$@" ;;
+  points)        cmd_points ;;
+  ls)            shift; cmd_ls "$@" ;;
+  external-test) cmd_external test ;;
+  external-init) cmd_external init ;;
+  external-sync) shift; cmd_external sync "$@" ;;
+  status)        cmd_status ;;
+  validate)      cmd_validate ;;
+  update-cron)   cmd_update_cron ;;
+  *)             usage ;;
+esac
