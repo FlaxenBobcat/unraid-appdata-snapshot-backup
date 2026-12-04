@@ -65,12 +65,12 @@ label.asb-switch + .asb-switch-label { margin-left: 8px; vertical-align: middle;
 /* container picker: searchable tiles with the container's own icon */
 .asb-find { display: flex; align-items: center; gap: 10px; margin: 0 0 10px; flex-wrap: wrap; }
 .asb-find input[type=search] { width: 260px; max-width: 100%; margin: 0; }
-.asb-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px; max-height: 330px; overflow-y: auto; padding: 2px; }
-.asb-tile { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid rgba(128,128,128,.28); border-radius: 6px;
-            cursor: pointer; min-width: 0; background: rgba(128,128,128,.04); transition: border-color .12s, background .12s; }
-.asb-tile:hover { border-color: rgba(230,138,0,.6); background: rgba(230,138,0,.06); }
-.asb-tile.sel { border-color: #e68a00; box-shadow: inset 0 0 0 1px #e68a00; background: rgba(230,138,0,.1); }
-.asb-tile img, .asb-tile .asb-ico { width: 30px; height: 30px; flex: 0 0 30px; border-radius: 5px; object-fit: contain; }
+.asb-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 2px; max-height: 330px; overflow-y: auto; }
+.asb-tile { display: flex; align-items: center; gap: 10px; padding: 7px 10px; border: none; border-radius: 0;
+            cursor: pointer; min-width: 0; background: rgba(128,128,128,.06); transition: background .12s; }
+.asb-tile:hover { background: rgba(128,128,128,.16); }
+.asb-tile.sel { box-shadow: inset 3px 0 0 #e68a00; background: rgba(230,138,0,.16); }
+.asb-tile img, .asb-tile .asb-ico { width: 30px; height: 30px; flex: 0 0 30px; object-fit: contain; }
 .asb-tile .asb-ico { display: flex; align-items: center; justify-content: center; font-size: 17px; background: rgba(128,128,128,.18); }
 .asb-tile .asb-tname { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .asb-tile .asb-tsub { font-size: .85em; opacity: .6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

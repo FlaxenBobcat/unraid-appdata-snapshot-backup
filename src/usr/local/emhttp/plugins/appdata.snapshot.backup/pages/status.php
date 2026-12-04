@@ -13,7 +13,7 @@
 <div id="asbOne" class="asb-panel" style="display:none;max-width:none;margin:8px 0 16px">
   <div class="asb-find">
     <h3 style="margin:0;flex:1 1 auto">Back up one container</h3>
-    <input type="search" id="asbOneFind" placeholder="Find a container..." autocomplete="off">
+    <input type="text" id="asbOneFind" placeholder="Find a container..." autocomplete="off">
     <button type="button" onclick="asbOneToggle(false)" title="Close" style="margin:0"><i class="fa fa-times"></i></button>
   </div>
   <p class="asb-muted" style="margin:0 0 10px">Handy before you change something in a container. Pick its folder; the container keeps running.</p>

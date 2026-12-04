@@ -2,8 +2,8 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "appdata.snapshot.backup">
 <!ENTITY author    "FlaxenBobcat">
-<!ENTITY version   "2026.12.04h">
-<!ENTITY sha256    "aaa4bad5f2eedf6b1eacee2348af4d377d0ea0c4fedd45716babacf552f9d33c">
+<!ENTITY version   "2026.12.04i">
+<!ENTITY sha256    "33ffa893cab38ec4e023e3aa3111907bbd1e7053b7119548b71bebb1ebbdde68">
 <!ENTITY restic    "0.20.0">
 <!ENTITY resticSHA "0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7">
 <!ENTITY gitURL    "https://raw.githubusercontent.com/FlaxenBobcat/unraid-appdata-snapshot-backup/main">
@@ -16,6 +16,9 @@
         support="https://github.com/FlaxenBobcat/unraid-appdata-snapshot-backup/issues" icon="clone">
 
 <CHANGES>
+###2026.12.04i
+- Restore tab restyled with Unraid's own title bars, tables, label rows and buttons
+
 ###2026.12.04h
 - Restore tab redone: pick the container, pick when, pick how (put it back, copy to a folder, download), with progress right there
 - "Put it back" asks for a second click instead of a pop-up, and names the containers it will stop

@@ -8,33 +8,32 @@ include '/usr/local/emhttp/plugins/appdata.snapshot.backup/pages/common.php';
 include '/usr/local/emhttp/plugins/appdata.snapshot.backup/pages/restore.php';
 ?>
 <div class="asb-rs">
-  <div class="asb-step" id="asbS1">
-    <h3><span class="asb-num">1</span> What do you want back? <span class="asb-chosen"></span></h3>
-    <div class="asb-find"><input type="search" id="asbFind" placeholder="Find a container..." autocomplete="off"></div>
-    <div class="asb-tiles" id="asbItems"><div class="asb-none"><i class="fa fa-spinner fa-spin"></i> Loading...</div></div>
-  </div>
+<div class="title"><span class="left"><i class="fa fa-cubes title"></i>Container</span>
+  <span class="right"><input type="text" id="asbFind" placeholder="Find a container..." autocomplete="off" style="margin:0;width:220px"></span></div>
+<div class="asb-rs-pad">
+  <div class="asb-tiles" id="asbItems"><div class="asb-none"><i class="fa fa-spinner fa-spin"></i> Loading...</div></div>
+</div>
 
-  <div class="asb-step off" id="asbS2">
-    <h3><span class="asb-num">2</span> From when? <span class="asb-chosen"></span></h3>
-    <div class="asb-pts" id="asbPts"><div class="asb-none">Pick something above first.</div></div>
-    <div class="asb-what" id="asbWhat" style="display:none"></div>
-    <div id="asbBrowseBox" style="display:none">
-      <div class="asb-crumbs" id="asbCrumbs"></div>
-      <div class="asb-browser"><table class="asb-table" id="asbBrowse"><thead><tr><th>Name</th><th>Size</th><th>Modified</th></tr></thead><tbody></tbody></table></div>
-      <div class="asb-msg" id="asbSelNote" style="display:none"></div>
-    </div>
+<div id="asbS2" class="asb-rs-off">
+<div class="title"><span class="left"><i class="fa fa-clock-o title"></i>Restore point</span><span class="right" id="asbItemName"></span></div>
+<div class="asb-rs-pad">
+  <table class="tablesorter" id="asbPtTable"><thead><tr><th style="width:30%">Date</th><th style="width:30%">Kind</th><th>Snapshot</th></tr></thead>
+    <tbody id="asbPts"><tr><td colspan="3" class="asb-muted">Choose a container above.</td></tr></tbody></table>
+  <p id="asbWhat" style="display:none;margin:10px 0 0"></p>
+  <div id="asbBrowseBox" style="display:none">
+    <div class="asb-crumbs" id="asbCrumbs"></div>
+    <div class="asb-browser"><table class="tablesorter" id="asbBrowse"><thead><tr><th>Name</th><th style="width:15%">Size</th><th style="width:25%">Modified</th></tr></thead><tbody></tbody></table></div>
+    <p id="asbSelNote" style="display:none;margin:8px 0 0"></p>
   </div>
+</div>
+</div>
 
-  <div class="asb-step off" id="asbS3">
-    <h3><span class="asb-num">3</span> How?</h3>
-    <div class="asb-modes" id="asbModes"></div>
-    <div class="asb-target" id="asbTargetRow" style="display:none">
-      <span>Copy into</span><input type="text" id="asbTarget" value="/mnt/user/temp/asb-restore">
-    </div>
-    <div class="asb-go">
-      <div class="asb-go-text" id="asbSum">Pick what to restore and from when.</div>
-      <button type="button" id="asbGo" disabled>Restore</button>
-    </div>
-    <div class="asb-progress" id="asbRun" style="display:none"></div>
-  </div>
+<div id="asbS3" class="asb-rs-off">
+<div class="title"><span class="left"><i class="fa fa-undo title"></i>Restore</span></div>
+<dl><dt>Restoring:</dt><dd><span id="asbSum">Choose a container and a restore point above.</span></dd></dl>
+<dl><dt>Method:</dt><dd><select id="asbMode"></select><span class="asb-muted" id="asbModeNote"></span></dd></dl>
+<dl id="asbTargetRow" style="display:none"><dt>Copy into:</dt><dd><input type="text" id="asbTarget" value="/mnt/user/temp/asb-restore"></dd></dl>
+<dl><dt>&nbsp;</dt><dd><input type="button" id="asbGo" value="Restore" disabled style="width:auto;min-width:110px"></dd></dl>
+<dl id="asbRunRow" style="display:none"><dt>Progress:</dt><dd><div class="asb-progress" id="asbRun"></div></dd></dl>
+</div>
 </div>
