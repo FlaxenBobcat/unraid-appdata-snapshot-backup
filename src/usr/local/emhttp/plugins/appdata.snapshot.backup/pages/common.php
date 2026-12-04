@@ -7,7 +7,9 @@ function asb_switch($key) { return '<label class="asb-switch"><input type="check
 .asb-table th { font-weight: 600; }
 .asb-muted { opacity: .65; }
 .asb-ok { color: #3c9a3c; } .asb-warn { color: #e69500; } .asb-fail { color: #d9534f; } .asb-run { color: #3a87ad; }
-.asb-problems { border-left: 4px solid #e69500; padding: 8px 12px; margin: 8px 0 16px; background: rgba(230,149,0,.08); }
+.asb-problems { margin: 4px 0 14px; }
+.asb-problems p { margin: 0 0 6px; padding-left: 22px; text-indent: -22px; line-height: 1.5; }
+.asb-problems p i { color: #e68a00; width: 22px; text-indent: 0; text-align: left; }
 .asb-problems:empty { display: none; }
 .asb-cards { display: flex; flex-wrap: wrap; gap: 12px; margin: 8px 0 16px; }
 .asb-card { flex: 1 1 220px; border: 1px solid rgba(128,128,128,.3); border-radius: 6px; padding: 10px 14px; }
@@ -121,7 +123,7 @@ function asbProblems(sel, scope) {
       if (el.length) el.closest('dd').append('<div class="asb-field-err">' + asbEsc(x.msg) + '</div>');
       else general.push(x.msg);
     });
-    $(sel).html(general.length ? '<b>Needs attention:</b><ul>' + general.map(x => '<li>' + asbEsc(x) + '</li>').join('') + '</ul>' : '');
+    $(sel).html(general.map(x => '<p><i class="fa fa-exclamation-triangle"></i>' + asbEsc(x) + '</p>').join(''));
   });
 }
 

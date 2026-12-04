@@ -34,7 +34,18 @@ function read_json($p) {
   if (!is_array($d)) out(['error' => basename($p) . ' could not be read; nothing was changed'], 500);
   return $d;
 }
+// PHP turns an empty {} into [] when it decodes and re-encodes, and jq can't look up a name in []. So settings that are
+// objects in defaults.json (folders, db_overrides, hooks) are written back as {} when empty.
+function keep_objects($data) {
+  global $defaults;
+  $d = json_decode(@file_get_contents($defaults));
+  if (is_object($d)) foreach ($d as $k => $v)
+    if (is_object($v) && isset($data[$k]) && $data[$k] === []) $data[$k] = new stdClass;
+  return $data;
+}
 function write_json($p, $data, $mode = null) {
+  global $settings;
+  if ($p === $settings) $data = keep_objects($data);
   $j = json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
   $tmp = dirname($p) . '/.' . basename($p) . '.' . getmypid();
   if ($j === false || file_put_contents($tmp, $j) !== strlen($j)) { @unlink($tmp); out(['error' => 'Could not save ' . basename($p)], 500); }

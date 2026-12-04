@@ -2,8 +2,8 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "appdata.snapshot.backup">
 <!ENTITY author    "FlaxenBobcat">
-<!ENTITY version   "2026.12.04j">
-<!ENTITY sha256    "bcc31667d7b52f50d6799e6557a8788509b0c042d11c0b50348debb505bc94a7">
+<!ENTITY version   "2026.12.04k">
+<!ENTITY sha256    "728c2c61c499adde74dbb8e7c5e266bd26f90afaaf9042f551ef0cb2b11bf824">
 <!ENTITY restic    "0.20.0">
 <!ENTITY resticSHA "0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7">
 <!ENTITY gitURL    "https://raw.githubusercontent.com/FlaxenBobcat/unraid-appdata-snapshot-backup/main">
@@ -14,6 +14,10 @@
 ]>
 <PLUGIN name="&name;" author="&author;" version="&version;" pluginURL="&pluginURL;" min="7.0.0"
         support="https://github.com/FlaxenBobcat/unraid-appdata-snapshot-backup/issues" icon="clone">
+
+###2026.12.04k
+- Fix: saving Settings could store an empty list where an empty object belongs, which stopped database containers being detected and dumped
+- Problems at the top of Settings and Status are shown as plain warning lines instead of a box
 
 ###2026.12.04j
 - Warns about containers that keep data in Docker volumes instead of appdata (for example Nextcloud All-in-One), since those are not in the backups

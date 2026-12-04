@@ -74,7 +74,8 @@ load_config() {
   migrate_settings
   local user='{}'
   [[ -s "$SETTINGS" ]] && user="$(cat "$SETTINGS")"
-  CONF="$(jq -s '.[0] * .[1]' "$DEFAULTS" <(echo "$user"))" || { echo "Invalid settings.json" >&2; exit 2; }
+  # an empty {} saved as [] by PHP would break lookups, so read it as {}
+  CONF="$(jq -s '.[0] as $d | $d * (.[1] | with_entries(if .value == [] and ($d[.key] | type) == "object" then .value = {} else . end))' "$DEFAULTS" <(echo "$user"))" || { echo "Invalid settings.json" >&2; exit 2; }
   [[ "$MIGRATED" == 1 ]] && { MIGRATED=2; cmd_update_cron >/dev/null 2>&1; }   # schedule the migrated destination
 }
 cfg() { jq -r "$1 // empty" <<<"$CONF"; }
@@ -320,7 +321,7 @@ outside_data() {
     done < <(docker inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{"\t"}}{{.Destination}}{{"\t"}}{{.Source}}{{"\n"}}{{end}}{{end}}' "$c" 2>/dev/null)
     [[ -n "$vols" ]] || continue
     if [[ "$img" == *nextcloud/all-in-one* ]]; then
-      echo "$c (Nextcloud All-in-One) keeps its data in Docker volumes, not in $SRC, so it is NOT in these backups. Turn on the backup built into the AIO interface and point it at an array disk."
+      echo "Nextcloud All-in-One keeps its data in Docker volumes, not in $SRC, so it isn't in these backups. Use the backup in the AIO interface instead."
     else
       echo "$c keeps data in a Docker volume, not in $SRC, so it is NOT in these backups: $vols. To back it up, map that path to a folder in $SRC in the container's settings."
     fi
