@@ -2,8 +2,8 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "appdata.snapshot.backup">
 <!ENTITY author    "FlaxenBobcat">
-<!ENTITY version   "2026.12.04a">
-<!ENTITY md5       "36dfbc5e5c80dd5c5b413472e048d856">
+<!ENTITY version   "2026.12.04b">
+<!ENTITY md5       "f8f48414f21ab74b1a6b2e46d1f5440b">
 <!ENTITY restic    "0.20.0">
 <!ENTITY resticSHA "0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7">
 <!ENTITY gitURL    "https://raw.githubusercontent.com/FlaxenBobcat/unraid-appdata-snapshot-backup/main">
@@ -16,6 +16,13 @@
         support="https://github.com/FlaxenBobcat/unraid-appdata-snapshot-backup/issues" icon="clone">
 
 <CHANGES>
+###2026.12.04b
+- First-time setup: pick two disks and start, everything else has defaults
+- Basic / Advanced view, on/off switches, a ? help button on every option
+- Databases found and dumped automatically (PostgreSQL, MariaDB/MySQL, MongoDB)
+- Step-by-step off-site setup with a connection test and SSH key helper
+- Problems shown next to the setting they relate to
+
 ###2026.12.04a
 - Scheduled jobs only run when Scheduled backups is enabled
 

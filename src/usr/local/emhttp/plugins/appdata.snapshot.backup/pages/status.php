@@ -59,5 +59,5 @@ function asbLoadLog() {
   });
 }
 $('#asbLogSel').on('change', asbLoadLog);
-$(function () { asbRefresh(); asbProblems('#asbStProblems'); });
+$(function () { asbRefresh(); asbProblems('#asbStProblems', '#asbStProblems'); });
 </script>

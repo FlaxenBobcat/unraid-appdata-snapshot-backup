@@ -21,10 +21,10 @@ and a restore tab, but it doesn't have to stop and restart every container to ge
   data (the old data is kept), or download it as a `.tar`.
 - **User script hooks.** Run scripts before or after the run, before or after the snapshot, after the backup, and
   before or after the monthly archive. They work with the User Scripts plugin.
-- **Live database dumps.** Optional `pg_dumpall` or `mariadb-dump` of database containers just before the snapshot,
-  without stopping them.
+- **Automatic database dumps.** Database containers (PostgreSQL, MariaDB/MySQL, MongoDB) are found automatically and
+  exported just before the snapshot while they keep running. New ones are added automatically, with a notification.
 - **Off-site copy.** Optional copy to a second, password-protected repository over SFTP, S3, Backblaze B2, a restic REST
-  server, a USB disk or an rclone remote.
+  server, a USB disk or an rclone remote. A step-by-step setup tests the connection before anything is created.
 - **Unraid notifications** at the level you choose: errors only, errors and warnings, or everything.
 
 ## Requirements
@@ -40,8 +40,10 @@ In Unraid go to **Plugins → Install Plugin**, paste this URL and click **Insta
 https://raw.githubusercontent.com/FlaxenBobcat/unraid-appdata-snapshot-backup/main/appdata.snapshot.backup.plg
 ```
 
-Then open **Settings → Utilities → Appdata Snapshot Backup**, choose where the backups go, and set
-**Scheduled backups** to *Enabled*.
+Then open **Settings → Utilities → Appdata Snapshot Backup**. The first-time setup asks only where the backups and
+monthly archives should go (it suggests the two disks with the most free space), then click **Start backing up**.
+Everything else has sensible defaults. Switch to **Advanced view** for exclusions, hooks, database options and schedules,
+and click any **?** for a plain-English explanation of an option.
 
 Tip: put the restic repository and the monthly archives on **different disks**, for example
 `/mnt/disk6/backups/restic` and `/mnt/disk7/backups/monthly`, so one failing disk can't take out both.

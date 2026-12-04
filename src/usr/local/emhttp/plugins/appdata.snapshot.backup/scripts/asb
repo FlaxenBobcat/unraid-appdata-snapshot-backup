@@ -196,29 +196,94 @@ exclude_list() {
 
 # ---------------------------------------------------------------- database dumps
 
+# Database containers are recognised by the last part of their image name, e.g.
+# postgres:16, bitnami/postgresql, ghcr.io/immich-app/postgres, linuxserver/mariadb, mongo:7.
+# Tools such as postgres-exporter, pgadmin or mongo-express do not match.
+DB_IMAGE_RE='^(postgres|postgresql|postgis|timescaledb|timescaledb-ha|pgvector|pgvecto-rs)$:postgres
+^(mariadb|mysql|percona-server)$:mariadb
+^(mongo|mongodb|mongodb-community-server)$:mongo'
+
+detect_dbs() {   # JSON array of {container, engine, user, image, running}
+  local c img base engine user running line re eng
+  for c in $(docker ps -a --format '{{.Names}}' 2>/dev/null); do
+    img="$(docker inspect -f '{{.Config.Image}}' "$c" 2>/dev/null)"
+    base="${img##*/}"; base="${base%%[:@]*}"; base="${base,,}"
+    engine=""
+    while IFS= read -r line; do
+      re="${line%:*}"; eng="${line##*:}"
+      [[ "$base" =~ $re ]] && { engine="$eng"; break; }
+    done <<<"$DB_IMAGE_RE"
+    [[ -n "$engine" ]] || continue
+    user=""
+    [[ "$engine" == "postgres" ]] && user="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c" | sed -n 's/^POSTGRES_USER=//p' | head -1)"
+    running="$(docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null)"
+    jq -n --arg c "$c" --arg e "$engine" --arg u "${user:-postgres}" --arg i "$img" --arg r "$running" \
+      '{container:$c, engine:$e, user:(if $e=="postgres" then $u else "" end), image:$i, running:($r=="true")}'
+  done | jq -s .
+}
+
+# Effective list: detected databases (unless switched off or auto-detect is off) plus any added by hand
+db_targets() {
+  local detected='[]'
+  [[ "$(cfg .db_auto)" == "yes" ]] && detected="$(detect_dbs)"
+  jq -n --argjson d "$detected" --argjson c "$CONF" '
+    ($c.db_overrides // {}) as $o
+    | [ $d[] | select(($o[.container].enabled // "yes") != "no")
+        | .user = (if (($o[.container].user // "") != "") then $o[.container].user else .user end) ]
+      + ($c.db_extra // [])
+    | unique_by(.container)'
+}
+
+note_new_dbs() {   # tell the user once when a new database container starts being dumped
+  local known="$CFGDIR/known_dbs.json" now new
+  now="$(jq -c '[.[].container]' <<<"$1")"
+  if [[ ! -s "$known" ]]; then echo "$now" > "$known"; return; fi
+  new="$(jq -r --argjson k "$(cat "$known")" '.[] | select(. as $x | $k | index($x) | not)' <<<"$now" | paste -sd, -)"
+  echo "$now" > "$known"
+  if [[ -n "$new" ]]; then
+    info "New database container(s) found and added to backups: $new"
+    [[ -x "$NOTIFY" && "$(cfg .notify)" != "none" ]] && "$NOTIFY" -e "Appdata Snapshot Backup" -s "New database added to backups" \
+      -d "Found $new. It will now be dumped before every backup. You can switch this off in Settings (Advanced view)." -i warning >/dev/null 2>&1
+  fi
+}
+
 db_dumps() {
-  local n i c engine user out dir
-  n="$(jq '.db_dumps | length' <<<"$CONF")"
+  local list n i c engine user out dir
+  list="$(db_targets)"
+  [[ "$(cfg .db_auto)" == "yes" ]] && note_new_dbs "$list"
+  n="$(jq 'length' <<<"$list")"
   [[ "$n" -gt 0 ]] || return 0
   setup_src_vars
   dir="$POOL/$SRC/.asb-dumps"; mkdir -p "$dir"
   for ((i=0; i<n; i++)); do
-    c="$(jq -r ".db_dumps[$i].container" <<<"$CONF")"
-    engine="$(jq -r ".db_dumps[$i].engine" <<<"$CONF")"
-    user="$(jq -r ".db_dumps[$i].user // empty" <<<"$CONF")"
-    out="$dir/$c.sql.zst"
+    c="$(jq -r ".[$i].container" <<<"$list")"
+    engine="$(jq -r ".[$i].engine" <<<"$list")"
+    user="$(jq -r ".[$i].user // empty" <<<"$list")"
+    out="$dir/$c.sql.zst"; [[ "$engine" == "mongo" ]] && out="$dir/$c.mongo.archive.zst"
     if [[ "$(docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null)" != "true" ]]; then
-      warn "Database dump: container $c is not running, skipping"; continue
+      info "Database dump: $c is not running, skipping (its files are still in the snapshot)"; continue
     fi
     info "Database dump: $c ($engine)"
     case "$engine" in
       postgres) docker exec "$c" pg_dumpall -U "${user:-postgres}" ;;
       mariadb|mysql) docker exec "$c" sh -c 'P="${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}"; if command -v mariadb-dump >/dev/null; then exec mariadb-dump --all-databases --single-transaction -uroot -p"$P"; else exec mysqldump --all-databases --single-transaction -uroot -p"$P"; fi' ;;
+      mongo) docker exec "$c" sh -c 'if [ -n "$MONGO_INITDB_ROOT_USERNAME" ]; then exec mongodump --archive --quiet --authenticationDatabase admin -u "$MONGO_INITDB_ROOT_USERNAME" -p "$MONGO_INITDB_ROOT_PASSWORD"; else exec mongodump --archive --quiet; fi' ;;
       *) warn "Database dump: unknown engine '$engine' for $c"; continue ;;
     esac 2>>"$LOGFILE" | zstd -q -T0 -o "$out.tmp" -f
     if [[ $? -eq 0 && -s "$out.tmp" ]]; then mv -f "$out.tmp" "$out"; info "Database dump written: $out ($(human "$(stat -c %s "$out")"))"
-    else rm -f "$out.tmp"; warn "Database dump of $c failed (previous dump kept)"; fi
+    else rm -f "$out.tmp"; warn "Database dump of $c failed (previous dump kept; its files are still in the snapshot)"; fi
   done
+}
+
+cmd_detect_dbs() { load_config; jq -n --argjson d "$(detect_dbs)" --argjson c "$CONF" \
+  '[$d[] | . + {enabled: (($c.db_overrides // {})[.container].enabled // "yes"), user_override: (($c.db_overrides // {})[.container].user // "")}]'; }
+
+cmd_suggest_disks() {   # array disks with the most free space, for the first-time setup
+  local d
+  for d in /mnt/disk[0-9]*; do
+    mountpoint -q "$d" || continue
+    df -B1 --output=avail,size "$d" | tail -1 | awk -v p="$d" '{printf "{\"path\":\"%s\",\"free\":%s,\"size\":%s}\n", p, $1, $2}'
+  done | jq -s 'sort_by(-.free)'
 }
 
 # ---------------------------------------------------------------- backup (daily)
@@ -385,6 +450,7 @@ finish_archive() {
 xr() {   # restic against the external repo, with its password and credentials
   local pwf; pwf="$(mktemp -p "$STATE")"
   secret .password > "$pwf"
+  [[ -s "$pwf" ]] || echo "asb-probe-no-password-set" > "$pwf"   # lets the connection test run before a password is chosen
   local -a envs=() args=()
   while IFS= read -r kv; do [[ -n "$kv" ]] && envs+=("$kv"); done < <(secret '.env // {} | to_entries[] | "\(.key)=\(.value)"')
   local key; key="$(cfg .external.sftp_key)"
@@ -395,20 +461,65 @@ xr() {   # restic against the external repo, with its password and credentials
   local rc=$?; rm -f "$pwf"; return $rc
 }
 
+set_external_flag() {   # remember in settings.json that the off-site repository is ready
+  local tmp; tmp="$(mktemp)"
+  [[ -s "$SETTINGS" ]] || echo '{}' > "$SETTINGS"
+  jq --arg v "$1" '.external.initialized = $v' "$SETTINGS" > "$tmp" && cat "$tmp" > "$SETTINGS"; rm -f "$tmp"
+}
+
+# Probe the external repository. Prints JSON {state, message}:
+#   ok        repository exists and the saved password opens it
+#   empty     destination reachable, no repository there yet (ready to create)
+#   locked    a repository exists but the password does not open it
+#   error     could not reach the destination (message says why)
+external_probe() {
+  local errf out; errf="$(mktemp -p "$STATE")"
+  if xr cat config >/dev/null 2>"$errf"; then out='{"state":"ok","message":"Connected. The repository exists and the password works."}'
+  elif grep -qiE 'repository does not exist|unable to open config file|Is there a repository at the following location' "$errf"; then
+    out='{"state":"empty","message":"Destination reachable. No repository there yet, so one will be created."}'
+  elif grep -qiE 'wrong password|no key found' "$errf"; then
+    out='{"state":"locked","message":"A repository already exists here, but this password does not open it."}'
+  else
+    out="$(jq -n --arg m "$(grep -vE '^\s*$' "$errf" | tail -3 | paste -sd' ' -)" '{state:"error", message:("Could not connect: " + $m)}')"
+  fi
+  cat "$errf" >>"$LOGFILE"; rm -f "$errf"
+  echo "$out"
+}
+
+cmd_keygen() {   # SSH key for SFTP destinations; prints the public key
+  local dir="$CFGDIR/ssh" key="$CFGDIR/ssh/id_ed25519"
+  mkdir -p "$dir"
+  [[ -f "$key" ]] || ssh-keygen -q -t ed25519 -N '' -C "appdata-snapshot-backup@$(hostname)" -f "$key" >/dev/null
+  chmod 600 "$key" 2>/dev/null
+  jq -n --arg k "$key" --arg p "$(cat "$key.pub")" '{key:$k, public:$p}'
+}
+
 cmd_external() {   # external-test | external-init | external-sync
   local sub="$1" wait=0; [[ "$2" == "--scheduled" ]] && wait=21600
-  load_config; start_log "external"; take_lock "$wait"; setup_repo_vars
-  [[ -n "$(cfg .external.repo)" ]] || { error "No external repository configured"; return 1; }
-  [[ -n "$(secret .password)" ]] || { error "External backups need a password; set one in the External tab"; return 1; }
+  load_config; setup_repo_vars
+  if [[ -z "$(cfg .external.repo)" ]]; then
+    [[ "$sub" == "sync" ]] || { echo '{"state":"error","message":"No destination set."}'; return 1; }
+  fi
   case "$sub" in
-    test)
-      if xr cat config >/dev/null 2>>"$LOGFILE"; then info "External repository reachable"; echo "OK: repository reachable and password correct"
-      else error "Cannot open external repository"; echo "FAILED: see log $LOGFILE"; return 1; fi ;;
+    test)   # no lock needed: read-only, and runs while you fill in the form
+      LOGFILE="$LOGDIR/external-test.log"; : > "$LOGFILE"
+      external_probe ;;
     init)
-      info "Initialising external repository $(cfg .external.repo)"
-      xr init --from-repo "$REPO" --from-insecure-no-password --copy-chunker-params >>"$LOGFILE" 2>&1 \
-        && { info "External repository created"; echo "OK"; } || { error "External init failed"; echo "FAILED: see log $LOGFILE"; return 1; } ;;
+      start_log external; take_lock 0
+      [[ -n "$(secret .password)" ]] || { echo '{"state":"error","message":"Set a password first."}'; return 1; }
+      ensure_repo || { echo '{"state":"error","message":"The local backup repository is not available yet."}'; return 1; }
+      local p; p="$(external_probe)"
+      case "$(jq -r .state <<<"$p")" in
+        ok)     set_external_flag yes; echo '{"state":"ok","message":"Connected to the existing repository."}' ;;
+        empty)  info "Creating external repository $(cfg .external.repo)"
+                if xr init --from-repo "$REPO" --from-insecure-no-password --copy-chunker-params >>"$LOGFILE" 2>&1; then
+                  set_external_flag yes; echo '{"state":"ok","message":"Repository created."}'
+                else error "External init failed"; echo '{"state":"error","message":"Creating the repository failed. See the log."}'; return 1; fi ;;
+        *)      echo "$p"; return 1 ;;
+      esac ;;
     sync)
+      start_log external; take_lock "$wait"
+      [[ -n "$(secret .password)" ]] || { error "Off-site copy has no password set"; set_status external failed "No password set"; return 1; }
       set_status external running "Off-site copy running"
       info "=== Copying backups to external repository ==="
       if xr copy --from-repo "$REPO" --from-insecure-no-password --tag asb >>"$LOGFILE" 2>&1; then
@@ -566,20 +677,25 @@ cmd_status() {
           archive:{path:$archive, size:$archive_size, free:($archive_free|tonumber? // 0)}, restic:$restic}'
 }
 
-cmd_validate() {   # problems the settings page should show
+cmd_validate() {   # problems the settings page should show, as [{field, msg}] (field = setting key, or "" for general)
   load_config; setup_src_vars; setup_repo_vars
   local h p
+  v() { jq -cn --arg f "$1" --arg m "$2" '{field:$f, msg:$m}'; }
   {
-    [[ -x "$RESTIC" ]] || echo "restic is not installed"
-    [[ "$(stat -f -c %T "$POOL" 2>/dev/null)" == "btrfs" ]] || echo "$POOL is not a btrfs pool: snapshots are not possible"
-    [[ -d "$POOL/$SRC" ]] || echo "$POOL/$SRC does not exist"
-    on_mounted_fs "$REPO" || echo "Repository path $REPO is not on a mounted disk or share"
-    [[ "$(cfg .archive_enabled)" == "yes" ]] && ! on_mounted_fs "$(cfg .archive_path)" && echo "Archive path $(cfg .archive_path) is not on a mounted disk or share"
+    [[ -x "$RESTIC" ]] || v "" "restic is not installed. Reinstall the plugin."
+    [[ "$(stat -f -c %T "$POOL" 2>/dev/null)" == "btrfs" ]] || v source_pool "$POOL is not a btrfs pool, so it can't be snapshotted."
+    [[ -d "$POOL/$SRC" ]] || v source_dir "$POOL/$SRC does not exist."
+    on_mounted_fs "$REPO" || v repo_path "This folder is not on a mounted disk or share. Is the array started?"
+    if [[ "$(cfg .archive_enabled)" == "yes" ]]; then
+      on_mounted_fs "$(cfg .archive_path)" || v archive_path "This folder is not on a mounted disk or share. Is the array started?"
+      [[ "$(cut -d/ -f1-3 <<<"$REPO")" == "$(cut -d/ -f1-3 <<<"$(cfg .archive_path)")" && "$REPO" == /mnt/disk* ]] \
+        && v archive_path "This is on the same disk as the backups. Use a different disk so one failure can't take out both."
+    fi
     for h in pre_run pre_snapshot post_snapshot post_backup post_run pre_archive post_archive; do
-      p="$(cfg ".hooks.$h")"; [[ -n "$p" && ! -f "$p" ]] && echo "Hook $h: $p does not exist"
+      p="$(cfg ".hooks.$h")"; [[ -n "$p" && ! -f "$p" ]] && v "hooks.$h" "The script $p no longer exists."
     done
-    [[ "$(cfg .external.enabled)" == "yes" && -z "$(secret .password)" ]] && echo "External copy is enabled but has no password"
-  } | jq -R . | jq -s .
+    [[ "$(cfg .external.enabled)" == "yes" && -z "$(secret .password)" ]] && v "external" "The off-site copy is switched on but has no password."
+  } | jq -s .
 }
 
 cmd_update_cron() {
@@ -619,6 +735,9 @@ Appdata Snapshot Backup
   asb points                 list restore points (JSON)
   asb ls <id> <path>         list a folder inside a restic snapshot (JSON)
   asb external-test|external-init|external-sync
+  asb external-keygen        SSH key for SFTP destinations
+  asb detect-dbs             database containers that will be dumped (JSON)
+  asb suggest-disks          array disks by free space (JSON)
   asb status | validate | update-cron
 EOF
 }
@@ -632,6 +751,9 @@ case "$1" in
   points)        cmd_points ;;
   ls)            shift; cmd_ls "$@" ;;
   external-test) cmd_external test ;;
+  external-keygen) load_config; cmd_keygen ;;
+  detect-dbs)    cmd_detect_dbs ;;
+  suggest-disks) cmd_suggest_disks ;;
   external-init) cmd_external init ;;
   external-sync) shift; cmd_external sync "$@" ;;
   status)        cmd_status ;;

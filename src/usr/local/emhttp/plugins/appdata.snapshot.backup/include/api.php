@@ -42,11 +42,14 @@ switch ($action) {
     $sec = is_file($secrets) ? (json_decode(file_get_contents($secrets), true) ?: []) : [];
     $s['external']['password_set'] = !empty($sec['password']);
     $s['external']['env_keys'] = array_keys($sec['env'] ?? []);
+    $s['_defaults'] = json_decode(file_get_contents($defaults), true);
     out($s);
 
   case 'status':   out(asb(['status']) ?: '{}');
   case 'validate': out(asb(['validate']) ?: '[]');
   case 'points':   out(asb(['points']) ?: '{"snapshots":[],"archives":[]}');
+  case 'dbs':      out(asb(['detect-dbs']) ?: '[]');
+  case 'disks':    out(asb(['suggest-disks']) ?: '[]');
 
   case 'ls':
     $id = preg_replace('/[^0-9a-f]/', '', $_GET['id'] ?? '');
@@ -132,12 +135,24 @@ switch ($action) {
     asb(['update-cron']);
     out(['ok' => true]);
 
+  case 'setup':   // first-time setup: only the two destinations are asked for, everything else uses defaults
+    if (!$isPost) out(['error' => 'POST required'], 405);
+    $repo = rtrim($_POST['repo_path'] ?? '', '/'); $arch = rtrim($_POST['archive_path'] ?? '', '/');
+    foreach ([$repo, $arch] as $p) if (!valid_rel($p) || strpos($p, '/mnt/') !== 0) out(['error' => 'Paths must be under /mnt'], 400);
+    $cur = is_file($settings) ? (json_decode(file_get_contents($settings), true) ?: []) : [];
+    $cur = array_merge($cur, ['repo_path' => $repo, 'archive_path' => $arch, 'enabled' => 'yes', 'setup_done' => 'yes']);
+    @mkdir($cfgDir, 0700, true);
+    file_put_contents($settings, json_encode($cur, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+    asb(['update-cron']);
+    out(['ok' => true]);
+
   case 'run':
     if (!$isPost) out(['error' => 'POST required'], 405);
     $job = $_POST['job'] ?? '';
     $allowed = ['backup' => ['backup'], 'check' => ['check'], 'archive' => ['archive', '--force'], 'external-sync' => ['external-sync']];
     if (isset($allowed[$job])) { asb_bg($allowed[$job]); out(['ok' => true]); }
-    if ($job === 'external-test' || $job === 'external-init') out(['ok' => true, 'output' => trim(asb([$job]) ?? '')]);
+    if ($job === 'external-test' || $job === 'external-init') out(['ok' => true, 'result' => json_decode(trim(asb([$job]) ?? ''), true)]);
+    if ($job === 'external-keygen') out(json_decode(asb(['external-keygen']) ?: '{}', true));
     out(['error' => 'unknown job'], 400);
 
   case 'restore':
